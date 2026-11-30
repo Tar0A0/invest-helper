@@ -69,28 +69,38 @@ CREATE TABLE IF NOT EXISTS strategy_signals (
     UNIQUE (symbol, signal_date, model_version)
 );
 
--- 5. 模擬倉位表：記錄目前持股數量、平均成本與自動停損停利設定
+-- 5. 模擬倉位表：記錄各帳戶目前持股數量、平均成本、自動停損停利、進場心態標籤與首次買進日期
 CREATE TABLE IF NOT EXISTS positions (
-    symbol            TEXT    PRIMARY KEY,
-    quantity          INTEGER NOT NULL CHECK (quantity >= 0),
-    avg_cost          REAL    NOT NULL CHECK (avg_cost >= 0),
-    stop_loss_price   REAL    CHECK (stop_loss_price IS NULL OR stop_loss_price > 0),
-    take_profit_price REAL    CHECK (take_profit_price IS NULL OR take_profit_price > 0),
-    updated_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    account_id         INTEGER NOT NULL DEFAULT 1,
+    symbol             TEXT    NOT NULL,
+    quantity           INTEGER NOT NULL CHECK (quantity >= 0),
+    avg_cost           REAL    NOT NULL CHECK (avg_cost >= 0),
+    stop_loss_price    REAL    CHECK (stop_loss_price IS NULL OR stop_loss_price > 0),
+    take_profit_price  REAL    CHECK (take_profit_price IS NULL OR take_profit_price > 0),
+    entry_mindset_tags TEXT    NOT NULL DEFAULT '',
+    first_bought_date  TEXT,
+    updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (account_id, symbol)
 );
 
--- 6. 模擬交易紀錄表：記錄每一筆下單、防呆確認狀態與最大虧損估算
+-- 6. 模擬交易紀錄表：記錄每一筆下單、費稅成本、已實現損益、心態標籤與復盤筆記
 CREATE TABLE IF NOT EXISTS orders (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id        INTEGER NOT NULL DEFAULT 1,
     symbol            TEXT    NOT NULL,
     side              TEXT    NOT NULL CHECK (side IN ('BUY', 'SELL')),
     order_type        TEXT    NOT NULL CHECK (order_type IN ('MANUAL', 'STOP_LOSS', 'TAKE_PROFIT')),
     quantity          INTEGER NOT NULL CHECK (quantity > 0),
     price             REAL    NOT NULL CHECK (price > 0),
+    fee               REAL    NOT NULL DEFAULT 0 CHECK (fee >= 0),
+    tax               REAL    NOT NULL DEFAULT 0 CHECK (tax >= 0),
+    realized_pnl      REAL,
     max_loss_estimate REAL    NOT NULL DEFAULT 0 CHECK (max_loss_estimate >= 0), -- 下單前估算最大可能虧損
     confirmed_by_user INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_by_user IN (0, 1)),
     status            TEXT    NOT NULL CHECK (status IN ('FILLED', 'REJECTED', 'LOCKED')),
     reject_reason     TEXT,
+    mindset_tags      TEXT    NOT NULL DEFAULT '',
+    journal_note      TEXT    NOT NULL DEFAULT '',
     created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -109,19 +119,75 @@ CREATE TABLE IF NOT EXISTS risk_settings (
 
 -- 8. 交易冷靜鎖定紀錄表：觸發防上頭條件後強制暫停買進至 unlock_at
 CREATE TABLE IF NOT EXISTS risk_lockouts (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    reason    TEXT    NOT NULL,
-    locked_at TEXT    NOT NULL,
-    unlock_at TEXT    NOT NULL
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL DEFAULT 1,
+    reason     TEXT    NOT NULL,
+    locked_at  TEXT    NOT NULL,
+    unlock_at  TEXT    NOT NULL
 );
 
--- 9. 模擬帳戶資金表（單例模式 id = 1）：記錄初始資金、可用現金與當日已實現損益
+-- 9. 模擬帳戶資金表（舊版單例相容 id = 1）：保留與 accounts(id=1) 同步以相容既有查詢
 CREATE TABLE IF NOT EXISTS account_state (
     id                 INTEGER PRIMARY KEY CHECK (id = 1),
     initial_cash       REAL    NOT NULL DEFAULT 1000000.0 CHECK (initial_cash > 0),
     cash_balance       REAL    NOT NULL DEFAULT 1000000.0 CHECK (cash_balance >= 0),
     daily_realized_pnl REAL    NOT NULL DEFAULT 0.0,
     updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 9b. 多帳戶模擬資金與費率設定表
+CREATE TABLE IF NOT EXISTS accounts (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    name               TEXT    NOT NULL,
+    initial_cash       REAL    NOT NULL DEFAULT 1000000.0 CHECK (initial_cash > 0),
+    cash_balance       REAL    NOT NULL DEFAULT 1000000.0 CHECK (cash_balance >= 0),
+    daily_realized_pnl REAL    NOT NULL DEFAULT 0.0,
+    pnl_date           TEXT    NOT NULL DEFAULT '',
+    fee_discount       REAL    NOT NULL DEFAULT 0.28 CHECK (fee_discount > 0 AND fee_discount <= 1.0),
+    min_fee_lot        INTEGER NOT NULL DEFAULT 20 CHECK (min_fee_lot >= 0),
+    min_fee_odd        INTEGER NOT NULL DEFAULT 1 CHECK (min_fee_odd >= 0),
+    created_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 9c. 台股除權息事件表（現金股利與股票分割/除權資訊）
+CREATE TABLE IF NOT EXISTS corporate_actions (
+    symbol      TEXT NOT NULL,
+    ex_date     TEXT NOT NULL,
+    action_type TEXT NOT NULL CHECK (action_type IN ('DIVIDEND', 'SPLIT')),
+    amount      REAL NOT NULL,
+    ratio_text  TEXT,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (symbol, ex_date, action_type)
+);
+
+-- 9d. 現金股利入帳紀錄表（防重複入帳 UNIQUE(account_id, symbol, ex_date)）
+CREATE TABLE IF NOT EXISTS dividend_logs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id     INTEGER NOT NULL,
+    symbol         TEXT    NOT NULL,
+    ex_date        TEXT    NOT NULL,
+    shares         INTEGER NOT NULL CHECK (shares > 0),
+    cash_per_share REAL    NOT NULL CHECK (cash_per_share > 0),
+    total_cash     REAL    NOT NULL CHECK (total_cash > 0),
+    credited_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (account_id, symbol, ex_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dividend_logs_account_exdate
+    ON dividend_logs (account_id, ex_date DESC);
+
+-- 9e. 每日績效快照表（含 0050.TW 大盤基準收盤價）
+CREATE TABLE IF NOT EXISTS equity_snapshots (
+    account_id           INTEGER NOT NULL,
+    snapshot_date        TEXT    NOT NULL,
+    total_equity         REAL    NOT NULL,
+    cash_balance         REAL    NOT NULL,
+    positions_value      REAL    NOT NULL,
+    cumulative_dividends REAL    NOT NULL DEFAULT 0.0,
+    benchmark_close      REAL,
+    updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (account_id, snapshot_date)
 );
 
 -- 10. Yahoo 台股全類別目錄與統計摘要表（上市/上櫃/興櫃/概念股/集團股/電子產業）

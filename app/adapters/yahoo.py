@@ -164,6 +164,73 @@ def parse_yahoo_chart_payload(symbol: str, payload: dict[str, Any]) -> list[Quot
     return quotes
 
 
+def parse_yahoo_events_payload(symbol: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """解析 Yahoo Finance `/v8/finance/chart` 回應中的除息（dividends）與除權／分割（splits）事件。"""
+    chart = payload.get("chart") or {}
+    if chart.get("error"):
+        err = chart["error"]
+        raise ValueError(f"Yahoo Finance 回傳錯誤：{err.get('description') or err}")
+
+    results = chart.get("result") or []
+    if not results:
+        return []
+
+    first = results[0] or {}
+    events = first.get("events") or {}
+    if not isinstance(events, dict):
+        return []
+
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _iter_event_items(block: Any) -> list[tuple[Any, dict[str, Any]]]:
+        if isinstance(block, dict):
+            return [(k, v) for k, v in block.items() if isinstance(v, dict)]
+        if isinstance(block, list):
+            return [(None, v) for v in block if isinstance(v, dict)]
+        return []
+
+    def _extract_ts(raw_key: Any, item: dict[str, Any]) -> int | None:
+        ts = _finite_nonneg_int(item.get("date"))
+        if ts is not None:
+            return ts
+        if isinstance(raw_key, str) and raw_key.isdigit():
+            return int(raw_key)
+        return _finite_nonneg_int(raw_key)
+
+    for raw_key, item in _iter_event_items(events.get("dividends")):
+        ts = _extract_ts(raw_key, item)
+        amount = _finite_positive_float(item.get("amount"))
+        if ts is None or amount is None:
+            continue
+        ex_date = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(TAIPEI_TZ).strftime("%Y-%m-%d")
+        deduped[(ex_date, "DIVIDEND")] = {
+            "symbol": symbol,
+            "ex_date": ex_date,
+            "action_type": "DIVIDEND",
+            "amount": round(amount, 4),
+            "ratio_text": None,
+        }
+
+    for raw_key, item in _iter_event_items(events.get("splits")):
+        ts = _extract_ts(raw_key, item)
+        numerator = _finite_positive_float(item.get("numerator"))
+        denominator = _finite_positive_float(item.get("denominator"))
+        if ts is None or numerator is None or denominator is None:
+            continue
+        ex_date = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(TAIPEI_TZ).strftime("%Y-%m-%d")
+        raw_ratio = item.get("splitRatio")
+        ratio_text = str(raw_ratio).strip() if raw_ratio is not None and str(raw_ratio).strip() else f"{numerator:g}:{denominator:g}"
+        deduped[(ex_date, "SPLIT")] = {
+            "symbol": symbol,
+            "ex_date": ex_date,
+            "action_type": "SPLIT",
+            "amount": round(numerator / denominator, 6),
+            "ratio_text": ratio_text,
+        }
+
+    return [deduped[k] for k in sorted(deduped.keys())]
+
+
 class YahooFinanceAdapter:
     """真實市場轉接器：透過 Yahoo Finance 公開圖表端點抓取歷史與最新日線報價。"""
 
@@ -205,3 +272,21 @@ class YahooFinanceAdapter:
             except Exception as exc:  # noqa: BLE001 - 單檔失敗不應拖垮整批查詢
                 self.last_errors[symbol] = f"{type(exc).__name__}: {exc}"
         return all_quotes
+
+    def fetch_corporate_actions(self, symbols: list[str], *, range_str: str = "1y") -> list[dict[str, Any]]:
+        """批次抓取多檔標的之除息與除權／股票分割事件，單檔失敗記錄 last_errors 不中斷整批。"""
+        self.last_errors = {}
+        all_actions: list[dict[str, Any]] = []
+        for symbol in symbols:
+            try:
+                url = (
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(symbol, safe='')}"
+                    f"?range={range_str}&interval=1d&events=div,splits"
+                )
+                req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
+                with self._opener(req, timeout=self.timeout_sec) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                all_actions.extend(parse_yahoo_events_payload(symbol, payload))
+            except Exception as exc:  # noqa: BLE001 - 單檔失敗不應拖垮整批查詢
+                self.last_errors[symbol] = f"{type(exc).__name__}: {exc}"
+        return all_actions

@@ -20,7 +20,22 @@ from urllib.parse import parse_qs, unquote, urlparse
 from app.adapters.mock import DEFAULT_WATCHLIST, MockMarketAdapter
 from app.adapters.yahoo import YahooFinanceAdapter
 from app.adapters.yahoo_class import TAIPEI_TZ, CategoryDef, YahooClassScraper
-from app.core.broker import check_stop_triggers, execute_order, get_latest_prices, get_portfolio, preview_order
+from app.core.broker import (
+    check_stop_triggers,
+    create_account,
+    execute_order,
+    get_latest_prices,
+    get_performance,
+    get_portfolio,
+    list_accounts,
+    preview_order,
+    preview_order_with_costs,
+    record_equity_snapshot,
+    reset_account,
+    sync_and_credit_dividends,
+    update_account,
+    update_order_journal,
+)
 from app.core.reality_check import evaluate_strategy_accuracy
 from app.core.risk_guard import OrderRequest
 from app.core.scheduler import TaskScheduler
@@ -30,6 +45,7 @@ from app.core.strategy import (
     run_strategy_and_save,
     simulate_conditional_forecast,
 )
+from app.core.trading_rules import MINDSET_TAGS
 from app.core.validator import save_validated_quotes, validate_quotes
 from app.db.database import db_health_check, get_connection, init_db
 
@@ -575,6 +591,8 @@ class AppService:
                     if current_watchlist:
                         run_strategy_and_save(conn, current_watchlist, source="yahoo")
                     check_stop_triggers(conn, source="yahoo", now=now_utc)
+                    for acct_row in conn.execute("SELECT id FROM accounts;").fetchall():
+                        record_equity_snapshot(conn, int(acct_row["id"]), source="yahoo", now=now_utc)
                 finally:
                     conn.close()
 
@@ -609,6 +627,8 @@ class AppService:
                 saved = save_validated_quotes(conn, validation)
                 run_strategy_and_save(conn, current_watchlist, source="mock")
                 check_stop_triggers(conn, source="mock", now=now_utc)
+                for acct_row in conn.execute("SELECT id FROM accounts;").fetchall():
+                    record_equity_snapshot(conn, int(acct_row["id"]), source="mock", now=now_utc)
 
                 err_msg = "；".join(f"{i.symbol}: {i.reason}" for i in validation.issues) if validation.issues else None
                 self.bump_data_version()
@@ -934,7 +954,7 @@ class AppService:
             "registered_jobs": len(self.scheduler._jobs),
         }
 
-    def get_overview(self) -> dict[str, Any]:
+    def get_overview(self, *, account_id: int = 1) -> dict[str, Any]:
         with self._lock:
             conn = get_connection(self.db_path)
             try:
@@ -959,6 +979,9 @@ class AppService:
                     "SELECT MAX(quote_time) AS max_t FROM market_quotes WHERE source = ?;",
                     (source,),
                 ).fetchone()
+                accounts = list_accounts(conn, source=source)
+                portfolio = get_portfolio(conn, watchlist, source=source, account_id=account_id)
+                current_account = next((a for a in accounts if a["id"] == account_id), None)
                 return {
                     "active_source": source,
                     "source_label": SOURCE_LABELS[source],
@@ -966,10 +989,156 @@ class AppService:
                     "latest_quote_time": max_row["max_t"] if max_row else None,
                     "stocks": stocks,
                     "daily_report": build_daily_report(stocks),
-                    "portfolio": get_portfolio(conn, watchlist, source=source),
+                    "accounts": accounts,
+                    "current_account": current_account,
+                    "portfolio": portfolio,
+                    "mindset_tag_labels": dict(MINDSET_TAGS),
                 }
             finally:
                 conn.close()
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                return list_accounts(conn, source=self.active_source)
+            finally:
+                conn.close()
+
+    def create_account(
+        self,
+        name: str,
+        initial_cash: float = 1_000_000.0,
+        *,
+        fee_discount: float = 0.28,
+        min_fee_lot: int = 20,
+        min_fee_odd: int = 1,
+    ) -> dict[str, Any]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                acct = create_account(
+                    conn,
+                    name,
+                    initial_cash,
+                    fee_discount=fee_discount,
+                    min_fee_lot=min_fee_lot,
+                    min_fee_odd=min_fee_odd,
+                    source=self.active_source,
+                )
+            finally:
+                conn.close()
+        self.bump_data_version()
+        return acct
+
+    def update_account(
+        self,
+        account_id: int,
+        *,
+        name: str | None = None,
+        fee_discount: float | None = None,
+        min_fee_lot: int | None = None,
+        min_fee_odd: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                acct = update_account(
+                    conn,
+                    account_id,
+                    name=name,
+                    fee_discount=fee_discount,
+                    min_fee_lot=min_fee_lot,
+                    min_fee_odd=min_fee_odd,
+                    source=self.active_source,
+                )
+            finally:
+                conn.close()
+        self.bump_data_version()
+        return acct
+
+    def reset_account(self, account_id: int, *, initial_cash: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                acct = reset_account(conn, account_id, initial_cash=initial_cash, source=self.active_source)
+            finally:
+                conn.close()
+        self.bump_data_version()
+        return acct
+
+    def get_performance(self, *, account_id: int = 1) -> dict[str, Any]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                return get_performance(conn, account_id=account_id, source=self.active_source)
+            finally:
+                conn.close()
+
+    def update_order_journal(
+        self,
+        order_id: int,
+        *,
+        mindset_tags: list[str] | str | None = None,
+        journal_note: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                order = update_order_journal(conn, order_id, mindset_tags=mindset_tags, journal_note=journal_note)
+            finally:
+                conn.close()
+        self.bump_data_version()
+        return order
+
+    def sync_dividends(self, *, account_id: int = 1) -> dict[str, Any]:
+        """同步持倉／自選股的 Yahoo 除權息事件，並自動將符合條件的現金股利入帳至指定帳戶。"""
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                # 確認帳戶存在並蒐集需同步的標的代碼
+                if conn.execute("SELECT 1 FROM accounts WHERE id = ?;", (account_id,)).fetchone() is None:
+                    raise KeyError(f"找不到模擬帳戶：{account_id}")
+                pos_syms = [
+                    str(r["symbol"])
+                    for r in conn.execute(
+                        "SELECT symbol FROM positions WHERE account_id = ? AND quantity > 0;",
+                        (account_id,),
+                    ).fetchall()
+                ]
+                wl_syms = list(self._get_watchlist(conn).keys())
+                symbols = list(dict.fromkeys(pos_syms + wl_syms))
+            finally:
+                conn.close()
+
+        actions: list[dict[str, Any]] = []
+        fetch_errors: dict[str, str] = {}
+        if symbols and hasattr(self.yahoo_adapter, "fetch_corporate_actions"):
+            try:
+                actions = self.yahoo_adapter.fetch_corporate_actions(symbols)
+                fetch_errors = dict(getattr(self.yahoo_adapter, "last_errors", {}) or {})
+            except Exception as exc:  # noqa: BLE001 - 網路異常時仍安全結算已入庫之除權息事件
+                fetch_errors = {"_adapter": f"{type(exc).__name__}: {exc}"}
+
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                sync_res = sync_and_credit_dividends(conn, account_id, actions)
+                record_equity_snapshot(conn, account_id, source=self.active_source)
+                watchlist = self._get_watchlist(conn)
+                portfolio = get_portfolio(conn, watchlist, source=self.active_source, account_id=account_id)
+                performance = get_performance(conn, account_id=account_id, source=self.active_source)
+            finally:
+                conn.close()
+
+        if sync_res["credited_total_cash"] > 0 or sync_res["actions_saved"] > 0:
+            self.bump_data_version()
+        return {
+            **sync_res,
+            "fetch_errors": fetch_errors,
+            "portfolio": portfolio,
+            "performance": performance,
+        }
 
     def get_reality_check(self) -> dict[str, Any]:
         with self._lock:
@@ -1036,25 +1205,92 @@ class AppService:
                 conn.close()
 
 
-def _parse_order_request(payload: dict[str, Any]) -> tuple[OrderRequest, float | None]:
+def _parse_account_id(raw: Any, *, default: int = 1) -> int:
+    if raw in (None, ""):
+        return default
+    if isinstance(raw, bool):
+        raise ValueError("account_id 格式不正確")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("account_id 必須為正整數") from exc
+    if val <= 0:
+        raise ValueError("account_id 必須大於 0")
+    return val
+
+
+def _parse_order_request(
+    payload: dict[str, Any],
+) -> tuple[OrderRequest, float | None, int, list[str] | str | None, str]:
     symbol = str(payload.get("symbol", "")).strip()
     side = str(payload.get("side", "")).strip().upper()
     if not symbol:
         raise ValueError("請選擇或輸入股票代碼")
+
+    account_id = _parse_account_id(payload.get("account_id"), default=1)
+    lot_mode = str(payload.get("lot_mode") or "").strip().lower()
+    raw_lots = payload.get("lots")
+    raw_qty = payload.get("quantity")
+
     try:
-        quantity = int(payload["quantity"])
-        price = float(payload["price"])
-    except (KeyError, TypeError, ValueError) as exc:
+        if lot_mode == "lot":
+            if raw_lots not in (None, ""):
+                lots = int(raw_lots)
+                if lots <= 0:
+                    raise ValueError("整張張數必須為正整數")
+                quantity = lots * 1000
+            elif raw_qty not in (None, ""):
+                quantity = int(raw_qty)
+                if quantity <= 0 or quantity % 1000 != 0:
+                    raise ValueError("整張模式股數必須為 1000 股的正整數倍")
+            else:
+                raise ValueError("請輸入整張張數或股數")
+        elif lot_mode == "odd":
+            if raw_qty in (None, ""):
+                raise ValueError("零股模式請輸入 1~999 股數")
+            quantity = int(raw_qty)
+            if not (1 <= quantity <= 999):
+                raise ValueError("零股模式股數必須介於 1 到 999 股")
+        elif lot_mode == "":
+            if raw_qty not in (None, ""):
+                quantity = int(raw_qty)
+            elif raw_lots not in (None, ""):
+                quantity = int(raw_lots) * 1000
+            else:
+                raise ValueError("請輸入下單數量")
+        else:
+            raise ValueError("lot_mode 必須為 'lot'（整張）或 'odd'（零股）")
+
+        raw_price = payload.get("price")
+        price = float(raw_price) if raw_price not in (None, "") else 0.0
+    except ValueError:
+        raise
+    except (KeyError, TypeError) as exc:
         raise ValueError("下單數量須為整數且價格須為數字") from exc
 
     raw_sl = payload.get("stop_loss_price")
     raw_tp = payload.get("take_profit_price")
-    sl = float(raw_sl) if raw_sl not in (None, "") else None
-    tp = float(raw_tp) if raw_tp not in (None, "") else None
+    try:
+        sl = float(raw_sl) if raw_sl not in (None, "") else None
+        tp = float(raw_tp) if raw_tp not in (None, "") else None
+    except (TypeError, ValueError) as exc:
+        raise ValueError("停損價與停利價須為數字") from exc
+
     if not math.isfinite(price) or (sl is not None and not math.isfinite(sl)) or (tp is not None and not math.isfinite(tp)):
         raise ValueError("價格、停損價與停利價須為有限數值")
+
     confirmed = bool(payload.get("confirmed_by_user", False))
-    return OrderRequest(symbol=symbol, side=side, quantity=quantity, price=price, stop_loss_price=sl, confirmed_by_user=confirmed), tp
+    mindset_tags = payload.get("mindset_tags")
+    journal_note = str(payload.get("journal_note") or "")
+    req = OrderRequest(
+        symbol=symbol,
+        side=side,
+        quantity=quantity,
+        price=price,
+        stop_loss_price=sl,
+        confirmed_by_user=confirmed,
+    )
+    return req, tp, account_id, mindset_tags, journal_note
 
 
 def create_server(
@@ -1114,8 +1350,10 @@ def create_server(
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, *, allow_empty: bool = False) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length == 0 and allow_empty:
+                return {}
             if length <= 0 or length > 1_000_000:
                 raise ValueError("請求內容長度無效")
             raw = self.rfile.read(length).decode("utf-8")
@@ -1161,7 +1399,25 @@ def create_server(
                 self._send_json(HTTPStatus.OK, {"items": service.search_stocks(q)})
                 return
             if path == "/api/overview":
-                self._send_json(HTTPStatus.OK, service.get_overview())
+                try:
+                    acct_id = _parse_account_id((query.get("account_id") or [None])[0], default=1)
+                    self._send_json(HTTPStatus.OK, service.get_overview(account_id=acct_id))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            if path == "/api/accounts":
+                self._send_json(HTTPStatus.OK, {"accounts": service.list_accounts()})
+                return
+            if path == "/api/performance":
+                try:
+                    acct_id = _parse_account_id((query.get("account_id") or [None])[0], default=1)
+                    self._send_json(HTTPStatus.OK, service.get_performance(account_id=acct_id))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
             if path == "/api/live":
                 self._send_json(HTTPStatus.OK, service.get_live_state())
@@ -1208,6 +1464,43 @@ def create_server(
 
         def _handle_put(self) -> None:
             path = urlparse(self.path).path
+
+            if path.startswith("/api/accounts/"):
+                raw_id = unquote(path[len("/api/accounts/"):]).strip("/")
+                try:
+                    acct_id = _parse_account_id(raw_id)
+                    body = self._read_json()
+                    acct = service.update_account(
+                        acct_id,
+                        name=str(body["name"]) if "name" in body else None,
+                        fee_discount=float(body["fee_discount"]) if "fee_discount" in body else None,
+                        min_fee_lot=int(body["min_fee_lot"]) if "min_fee_lot" in body else None,
+                        min_fee_odd=int(body["min_fee_odd"]) if "min_fee_odd" in body else None,
+                    )
+                    self._send_json(HTTPStatus.OK, {"account": acct, "accounts": service.list_accounts()})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path.startswith("/api/orders/") and path.endswith("/journal"):
+                raw_id = unquote(path[len("/api/orders/"):-len("/journal")]).strip("/")
+                try:
+                    order_id = _parse_account_id(raw_id)
+                    body = self._read_json()
+                    updated = service.update_order_journal(
+                        order_id,
+                        mindset_tags=body.get("mindset_tags") if "mindset_tags" in body else None,
+                        journal_note=str(body.get("journal_note", "")) if "journal_note" in body else None,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "order": updated})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             prefix = "/api/schedules/"
             if not path.startswith(prefix):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到指定路徑"})
@@ -1233,6 +1526,55 @@ def create_server(
 
         def _handle_post(self) -> None:
             path = urlparse(self.path).path
+
+            if path == "/api/accounts":
+                try:
+                    body = self._read_json()
+                    acct = service.create_account(
+                        str(body.get("name", "")),
+                        float(body.get("initial_cash", 1_000_000.0)),
+                        fee_discount=float(body.get("fee_discount", 0.28)),
+                        min_fee_lot=int(body.get("min_fee_lot", 20)),
+                        min_fee_odd=int(body.get("min_fee_odd", 1)),
+                    )
+                    self._send_json(HTTPStatus.OK, {"account": acct, "accounts": service.list_accounts()})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path.startswith("/api/accounts/") and path.endswith("/reset"):
+                raw_id = unquote(path[len("/api/accounts/"):-len("/reset")]).strip("/")
+                try:
+                    acct_id = _parse_account_id(raw_id)
+                    body = self._read_json(allow_empty=True)
+                    raw_cash = body.get("initial_cash")
+                    init_cash = float(raw_cash) if raw_cash not in (None, "") else None
+                    acct = service.reset_account(acct_id, initial_cash=init_cash)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "account": acct,
+                            "accounts": service.list_accounts(),
+                            "overview": service.get_overview(account_id=acct_id),
+                        },
+                    )
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/dividends/sync":
+                try:
+                    body = self._read_json(allow_empty=True)
+                    acct_id = _parse_account_id(body.get("account_id"), default=1)
+                    res = service.sync_dividends(account_id=acct_id)
+                    self._send_json(HTTPStatus.OK, res)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
 
             if path == "/api/watchlist":
                 try:
@@ -1283,42 +1625,75 @@ def create_server(
 
             if path == "/api/orders/preview":
                 try:
-                    req, _ = _parse_order_request(self._read_json())
+                    req, _, acct_id, _, _ = _parse_order_request(self._read_json())
                     with service._lock:
                         conn = get_connection(service.db_path)
                         try:
-                            check = preview_order(conn, req, source=service.active_source)
+                            check, cost_breakdown = preview_order_with_costs(
+                                conn, req, source=service.active_source, account_id=acct_id
+                            )
                         finally:
                             conn.close()
-                    self._send_json(HTTPStatus.OK, asdict(check))
+                    payload_out = asdict(check)
+                    payload_out["cost_breakdown"] = cost_breakdown
+                    self._send_json(HTTPStatus.OK, payload_out)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
             if path == "/api/orders":
                 try:
-                    req, tp = _parse_order_request(self._read_json())
+                    req, tp, acct_id, mindset_tags, journal_note = _parse_order_request(self._read_json())
                     with service._lock:
                         conn = get_connection(service.db_path)
                         try:
                             ok, check, order_info = execute_order(
-                                conn, req, take_profit_price=tp, source=service.active_source
+                                conn,
+                                req,
+                                take_profit_price=tp,
+                                source=service.active_source,
+                                account_id=acct_id,
+                                mindset_tags=mindset_tags,
+                                journal_note=journal_note,
                             )
+                            cost_breakdown = order_info.get("cost_breakdown") if order_info else None
+                            if cost_breakdown is None:
+                                _, cost_breakdown = preview_order_with_costs(
+                                    conn, req, source=service.active_source, account_id=acct_id
+                                )
                         finally:
                             conn.close()
                     status = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
                     if ok:
                         service.bump_data_version()
-                    self._send_json(status, {"ok": ok, "check": asdict(check), "order": order_info})
+                    self._send_json(
+                        status,
+                        {
+                            "ok": ok,
+                            "check": asdict(check),
+                            "order": order_info,
+                            "cost_breakdown": cost_breakdown,
+                        },
+                    )
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
             if path == "/api/positions/check-triggers":
+                try:
+                    body = self._read_json(allow_empty=True)
+                    acct_id = _parse_account_id(body.get("account_id")) if body.get("account_id") not in (None, "") else None
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
                 with service._lock:
                     conn = get_connection(service.db_path)
                     try:
-                        triggered = check_stop_triggers(conn, source=service.active_source)
+                        triggered = check_stop_triggers(conn, source=service.active_source, account_id=acct_id)
                     finally:
                         conn.close()
                 if triggered:

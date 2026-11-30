@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+TAIPEI_TZ = timezone(timedelta(hours=8))
 
 CORE_TABLES: tuple[str, ...] = (
     "market_quotes",
@@ -14,9 +16,13 @@ CORE_TABLES: tuple[str, ...] = (
     "schedule_configs",
     "job_logs",
     "strategy_signals",
+    "accounts",
     "positions",
     "orders",
     "risk_lockouts",
+    "corporate_actions",
+    "dividend_logs",
+    "equity_snapshots",
     "yahoo_categories",
     "yahoo_category_quotes",
 )
@@ -108,8 +114,17 @@ def db_health_check(db_path: str | Path) -> dict[str, Any]:
             conn.close()
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _today_taipei() -> str:
+    return datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+
+
 def init_db(db_path: str | Path) -> None:
-    """建立資料表並寫入預設風控參數與排程設定（可重複安全執行，含舊版排程表平滑升級）。"""
+    """建立資料表並寫入預設風控參數、多帳戶與排程設定（可重複安全執行，含舊版資料庫無痛平滑升級）。"""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -118,7 +133,7 @@ def init_db(db_path: str | Path) -> None:
     try:
         conn.executescript(schema_sql)
 
-        # 若既有資料庫的 schedule_configs 尚未包含 sync_classes 約束，進行無痛欄位約束升級
+        # 1. 若既有資料庫的 schedule_configs 尚未包含 sync_classes 約束，進行無痛欄位約束升級
         tbl_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schedule_configs';"
         ).fetchone()
@@ -145,10 +160,100 @@ def init_db(db_path: str | Path) -> None:
                 conn.execute("DROP TABLE _schedule_configs_old;")
             conn.execute("PRAGMA foreign_keys=ON;")
 
+        # 2. 若舊版 positions 尚無 account_id，平滑重建為 PRIMARY KEY (account_id, symbol) 並補新欄位
+        pos_cols = _table_columns(conn, "positions")
+        if "account_id" not in pos_cols:
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            with conn:
+                conn.execute("ALTER TABLE positions RENAME TO _positions_old;")
+                conn.execute(
+                    """
+                    CREATE TABLE positions (
+                        account_id         INTEGER NOT NULL DEFAULT 1,
+                        symbol             TEXT    NOT NULL,
+                        quantity           INTEGER NOT NULL CHECK (quantity >= 0),
+                        avg_cost           REAL    NOT NULL CHECK (avg_cost >= 0),
+                        stop_loss_price    REAL    CHECK (stop_loss_price IS NULL OR stop_loss_price > 0),
+                        take_profit_price  REAL    CHECK (take_profit_price IS NULL OR take_profit_price > 0),
+                        entry_mindset_tags TEXT    NOT NULL DEFAULT '',
+                        first_bought_date  TEXT,
+                        updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        PRIMARY KEY (account_id, symbol)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO positions
+                        (account_id, symbol, quantity, avg_cost, stop_loss_price, take_profit_price,
+                         entry_mindset_tags, first_bought_date, updated_at)
+                    SELECT 1, symbol, quantity, avg_cost, stop_loss_price, take_profit_price,
+                           '', substr(updated_at, 1, 10), updated_at
+                    FROM _positions_old;
+                    """
+                )
+                conn.execute("DROP TABLE _positions_old;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+        else:
+            with conn:
+                if "entry_mindset_tags" not in pos_cols:
+                    conn.execute("ALTER TABLE positions ADD COLUMN entry_mindset_tags TEXT NOT NULL DEFAULT '';")
+                if "first_bought_date" not in pos_cols:
+                    conn.execute("ALTER TABLE positions ADD COLUMN first_bought_date TEXT;")
+
+        # 3. 若舊版 orders 缺少多帳戶、費稅或復盤欄位，無痛補齊
+        order_cols = _table_columns(conn, "orders")
         with conn:
+            if "account_id" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;")
+            if "fee" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN fee REAL NOT NULL DEFAULT 0;")
+            if "tax" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN tax REAL NOT NULL DEFAULT 0;")
+            if "realized_pnl" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN realized_pnl REAL;")
+            if "mindset_tags" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN mindset_tags TEXT NOT NULL DEFAULT '';")
+            if "journal_note" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN journal_note TEXT NOT NULL DEFAULT '';")
+
+        # 4. 若舊版 risk_lockouts 缺少 account_id，無痛補齊
+        lock_cols = _table_columns(conn, "risk_lockouts")
+        if "account_id" not in lock_cols:
+            with conn:
+                conn.execute("ALTER TABLE risk_lockouts ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;")
+
+        with conn:
+            # 確保新欄位索引在遷移完成後建立（避免舊庫缺欄位報錯）
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_orders_account_created ON orders (account_id, created_at DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_risk_lockouts_account_unlock ON risk_lockouts (account_id, unlock_at DESC);"
+            )
+
             # 寫入預設防呆風控設定（單一標的上限 20%、每小時最多 3 單、當日虧損上限 5%、冷靜 60 分鐘）
             conn.execute("INSERT OR IGNORE INTO risk_settings (id) VALUES (1);")
             conn.execute("INSERT OR IGNORE INTO account_state (id) VALUES (1);")
+
+            # 若 accounts 為空，從 account_state (id=1) 搬移建立預設模擬帳戶 id=1
+            acct_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM accounts;").fetchone()["cnt"]
+            if acct_cnt == 0:
+                legacy = conn.execute("SELECT * FROM account_state WHERE id = 1;").fetchone()
+                init_cash = float(legacy["initial_cash"]) if legacy else 1_000_000.0
+                cash_bal = float(legacy["cash_balance"]) if legacy else 1_000_000.0
+                daily_pnl = float(legacy["daily_realized_pnl"]) if legacy else 0.0
+                today_tpe = _today_taipei()
+                conn.execute(
+                    """
+                    INSERT INTO accounts
+                        (id, name, initial_cash, cash_balance, daily_realized_pnl, pnl_date,
+                         fee_discount, min_fee_lot, min_fee_odd)
+                    VALUES (1, '預設模擬帳戶 (100萬)', ?, ?, ?, ?, 0.28, 20, 1);
+                    """,
+                    (init_cash, cash_bal, daily_pnl, today_tpe),
+                )
+
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO schedule_configs

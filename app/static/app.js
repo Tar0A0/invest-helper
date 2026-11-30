@@ -3,8 +3,14 @@
 const state = {
   stocks: [],
   portfolio: null,
+  accounts: [],
+  currentAccount: null,
+  accountId: Number(localStorage.getItem("stockmate-account-id")) || 1,
+  performance: null,
   selectedSymbol: null,
   pendingOrder: null,
+  pendingCheck: null,
+  editingOrderId: null,
   classGroup: "",
   selectedCategoryKey: "",
   allClasses: [],
@@ -25,6 +31,94 @@ const state = {
 const fmtMoney = (n) => Number(n).toLocaleString("zh-TW", { maximumFractionDigits: 2 });
 const isFiniteNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
 const GUIDE_STORAGE_KEY = "stockmate-guide-dismissed";
+const ACCOUNT_STORAGE_KEY = "stockmate-account-id";
+
+const MINDSET_TAG_DEFS = [
+  { key: "system_signal", label: "系統白話建議", warn: false },
+  { key: "value_hold", label: "存股價值", warn: false },
+  { key: "pullback_add", label: "回檔分批", warn: false },
+  { key: "social_tip", label: "聽社群報牌", warn: true },
+  { key: "fomo_chase", label: "怕錯過追高", warn: true },
+  { key: "panic_sell", label: "恐慌殺低", warn: true },
+];
+const MINDSET_TAG_MAP = Object.fromEntries(MINDSET_TAG_DEFS.map((t) => [t.key, t]));
+
+function parseMindsetTags(raw) {
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(",");
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const k = String(item || "").trim();
+    if (k && MINDSET_TAG_MAP[k] && !seen.has(k)) {
+      seen.add(k);
+      out.push(k);
+    }
+  }
+  return out;
+}
+
+function isEtfSymbol(symbol) {
+  const code = String(symbol || "").trim().split(".")[0] || "";
+  return code.startsWith("00");
+}
+
+function getAccountFeeConfig() {
+  const acct = state.currentAccount || {};
+  return {
+    feeDiscount: isFiniteNum(acct.fee_discount) ? Number(acct.fee_discount) : 0.28,
+    minFeeLot: isFiniteNum(acct.min_fee_lot) ? Number(acct.min_fee_lot) : 20,
+    minFeeOdd: isFiniteNum(acct.min_fee_odd) ? Number(acct.min_fee_odd) : 1,
+  };
+}
+
+function formatDiscountZh(discount) {
+  const val = Number(discount);
+  if (!Number.isFinite(val) || val <= 0) return "--";
+  if (val >= 0.995) return "無折扣";
+  return `${Number((val * 10).toFixed(2))} 折`;
+}
+
+function calcTwCosts(symbol, side, shares, price) {
+  const { feeDiscount, minFeeLot, minFeeOdd } = getAccountFeeConfig();
+  const notional = shares > 0 && price > 0 ? Math.round(shares * price * 100) / 100 : 0;
+  const isOddLot = shares % 1000 !== 0;
+  const minFee = isOddLot ? minFeeOdd : minFeeLot;
+  const fee = notional > 0 ? Math.max(minFee, Math.floor(notional * 0.001425 * feeDiscount)) : 0;
+  const taxRate = isEtfSymbol(symbol) ? 0.001 : 0.003;
+  const tax = side === "SELL" && notional > 0 ? Math.floor(notional * taxRate) : 0;
+  return {
+    notional,
+    isOddLot,
+    fee,
+    tax,
+    taxRate,
+    totalCost: fee + tax,
+    netCashDelta: side === "BUY" ? -(notional + fee) : notional - fee - tax,
+  };
+}
+
+function estimateRoundtripLoss(symbol, shares, price, sl) {
+  const buy = calcTwCosts(symbol, "BUY", shares, price);
+  if (sl !== null && Number.isFinite(sl) && sl > 0 && sl < price) {
+    const sellAtSl = calcTwCosts(symbol, "SELL", shares, sl);
+    const priceLoss = (price - sl) * shares;
+    return {
+      priceLoss,
+      buyFee: buy.fee,
+      estSellFee: sellAtSl.fee,
+      estSellTax: sellAtSl.tax,
+      netMaxLoss: priceLoss + buy.fee + sellAtSl.fee + sellAtSl.tax,
+    };
+  }
+  return {
+    priceLoss: buy.notional,
+    buyFee: buy.fee,
+    estSellFee: 0,
+    estSellTax: 0,
+    netMaxLoss: buy.notional + buy.fee,
+  };
+}
 
 function formatTaipeiTime(isoStr) {
   if (!isoStr) return "";
@@ -135,6 +229,14 @@ const GLOSSARY_TERMS = [
     metaphor: "生活比喻：「雞蛋不放同一個籃子」加上「衝動暫停鍵」。",
     desc: "本系統規定單一股票最多只佔模擬總資產 20%，避免重壓一檔踩雷傷筋動骨；當日已實現虧損達 -5% 或短時間內連續頻繁下單時，系統會自動鎖住買進功能，強迫先冷靜再做決定。",
     tip: "新手口訣：風控不是為了限制獲利，而是確保你在最衝動的時候不會把本金輸光。",
+  },
+  {
+    key: "tw_trade_costs",
+    title: "整張 / 零股與台股費稅",
+    code: "FEE & TAX",
+    metaphor: "生活比喻：買股票像搭計程車，有「起跳價（低消）」與賣出時的「過路費（證交稅）」。",
+    desc: "台股 1 張等於 1,000 股；資金較小時可用零股買 1～999 股。買進與賣出各收一次 0.1425% × 券商折數（預設 2.8 折，整張低消 20 元、零股低消 1 元）；賣出時政府另收證交稅（個股 0.3%、ETF 如 0050/0056 僅 0.1%）。",
+    tip: "新手口訣：頻繁短進短出會被手續費與證交稅吃掉獲利，下單前務必看含費稅的真實損益。",
   },
 ];
 
@@ -481,10 +583,63 @@ function renderInspector(stock) {
   );
 }
 
+function renderAccountsBar(data) {
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  const current = data.current_account || accounts.find((a) => Number(a.id) === Number(state.accountId)) || accounts[0] || null;
+  if (accounts.length) state.accounts = accounts;
+  if (current) {
+    state.currentAccount = current;
+    state.accountId = Number(current.id) || 1;
+    localStorage.setItem(ACCOUNT_STORAGE_KEY, String(state.accountId));
+  }
+
+  const sel = document.getElementById("account-select");
+  if (sel && state.accounts.length && document.activeElement !== sel) {
+    sel.replaceChildren(
+      ...state.accounts.map((a) => {
+        const initCash = isFiniteNum(a.initial_cash) ? Number(a.initial_cash) : Number(a.initial_capital || 0);
+        return el("option", {
+          value: String(a.id),
+          text: `${a.name}（本金 ${fmtMoney(initCash)} 元）`,
+        });
+      }),
+    );
+    sel.value = String(state.accountId);
+  }
+
+  const rulesPill = document.getElementById("account-rules-pill");
+  if (rulesPill) {
+    const { feeDiscount, minFeeLot, minFeeOdd } = getAccountFeeConfig();
+    const divs = data.portfolio && isFiniteNum(data.portfolio.cumulative_dividends)
+      ? Number(data.portfolio.cumulative_dividends)
+      : 0;
+    rulesPill.textContent = `手續費 ${formatDiscountZh(feeDiscount)}（整張低消${minFeeLot} / 零股${minFeeOdd}元）· 累計股利 ${fmtMoney(divs)} 元`;
+  }
+
+  // 同步帳戶設定表單（不打斷使用者編輯）
+  const settingsForm = document.getElementById("account-settings-form");
+  if (settingsForm && state.currentAccount && !settingsForm.contains(document.activeElement)) {
+    document.getElementById("acct-set-name").value = state.currentAccount.name || "";
+    const disc = isFiniteNum(state.currentAccount.fee_discount) ? Number(state.currentAccount.fee_discount) : 0.28;
+    document.getElementById("acct-set-discount").value = disc;
+    document.getElementById("acct-discount-zh").textContent = `（${formatDiscountZh(disc)}）`;
+    document.getElementById("acct-set-min-lot").value = isFiniteNum(state.currentAccount.min_fee_lot) ? Number(state.currentAccount.min_fee_lot) : 20;
+    document.getElementById("acct-set-min-odd").value = isFiniteNum(state.currentAccount.min_fee_odd) ? Number(state.currentAccount.min_fee_odd) : 1;
+    const resetInput = document.getElementById("acct-reset-capital");
+    const initCash = isFiniteNum(state.currentAccount.initial_cash)
+      ? Number(state.currentAccount.initial_cash)
+      : (isFiniteNum(state.currentAccount.initial_capital) ? Number(state.currentAccount.initial_capital) : null);
+    if (resetInput && document.activeElement !== resetInput && initCash !== null) {
+      resetInput.value = initCash;
+    }
+  }
+}
+
 function renderOverview(data) {
   const { portfolio, daily_report: report, stocks } = data;
   state.stocks = stocks;
   state.portfolio = portfolio || null;
+  renderAccountsBar(data);
 
   // 資料源指示與降級提示
   const sourceSel = document.getElementById("source-select");
@@ -517,9 +672,19 @@ function renderOverview(data) {
     banner.classList.add("hidden");
   }
 
-  // 帳戶摘要條
+  // 帳戶摘要條（含息總報酬 + 累計現金股利）
   document.getElementById("kpi-equity").textContent = `${fmtMoney(portfolio.total_equity)} 元`;
-  document.getElementById("kpi-return").textContent = `累計報酬 ${portfolio.total_return_pct >= 0 ? "+" : ""}${portfolio.total_return_pct}%`;
+  const totalRetWithDiv = isFiniteNum(portfolio.total_return_with_div_pct)
+    ? Number(portfolio.total_return_with_div_pct)
+    : Number(portfolio.total_return_pct || 0);
+  const cumDivs = isFiniteNum(portfolio.cumulative_dividends) ? Number(portfolio.cumulative_dividends) : 0;
+  const retEl = document.getElementById("kpi-return");
+  retEl.textContent = `含息總報酬 ${totalRetWithDiv >= 0 ? "+" : ""}${totalRetWithDiv.toFixed(2)}%`;
+  retEl.className = `strip-sub mono ${totalRetWithDiv > 0 ? "pos" : (totalRetWithDiv < 0 ? "neg" : "")}`;
+  const divEl = document.getElementById("kpi-dividends");
+  if (divEl) {
+    divEl.textContent = `累計現金股利 ${fmtMoney(cumDivs)} 元`;
+  }
   document.getElementById("kpi-cash").textContent = `${fmtMoney(portfolio.cash_balance)} 元`;
   const pnlEl = document.getElementById("kpi-pnl");
   pnlEl.textContent = `${portfolio.daily_realized_pnl >= 0 ? "+" : ""}${fmtMoney(portfolio.daily_realized_pnl)} 元`;
@@ -639,9 +804,11 @@ function renderOrderSymbolOptionsFromWatchlist(preferredSymbol = null) {
     }
   }
   const priceInput = document.getElementById("order-price");
-  const isEditingPrice = document.activeElement === priceInput;
-  if ((!priceInput.value && !isEditingPrice) || preferredSymbol) {
+  if (!priceInput.value || preferredSymbol) {
     prefillPriceForSelected();
+  } else {
+    // 唯讀最新市價隨行情同步，但不覆蓋使用者手動填好的停損／停利價
+    syncReadonlyMarketPriceOnly();
   }
 }
 
@@ -723,7 +890,39 @@ function setOrderSide(side) {
   updateOrderRiskPreview();
 }
 
-function prefillPriceForSelected() {
+function setLotMode(mode) {
+  const normalized = mode === "lot" ? "lot" : "odd";
+  const prevMode = document.getElementById("order-lot-mode").value;
+  document.getElementById("order-lot-mode").value = normalized;
+  document.getElementById("lot-mode-lot").classList.toggle("active-mode", normalized === "lot");
+  document.getElementById("lot-mode-odd").classList.toggle("active-mode", normalized === "odd");
+
+  const qtyInput = document.getElementById("order-qty");
+  const qtyLabel = document.getElementById("order-qty-label");
+  if (normalized === "lot") {
+    qtyLabel.textContent = "委託張數（1張 = 1,000股）";
+    qtyInput.removeAttribute("max");
+    if (prevMode !== "lot") qtyInput.value = "1";
+  } else {
+    qtyLabel.textContent = "委託股數（零股 1~999）";
+    qtyInput.setAttribute("max", "999");
+    if (prevMode !== "odd" || Number(qtyInput.value) > 999) qtyInput.value = "100";
+  }
+  updateOrderRiskPreview();
+}
+
+function getOrderActualShares() {
+  const lotMode = document.getElementById("order-lot-mode")?.value || "odd";
+  const rawQty = Math.floor(Number(document.getElementById("order-qty").value));
+  if (!Number.isFinite(rawQty) || rawQty <= 0) return { lotMode, rawQty: 0, shares: 0 };
+  return {
+    lotMode,
+    rawQty,
+    shares: lotMode === "lot" ? rawQty * 1000 : rawQty,
+  };
+}
+
+function findCurrentSymbolMarketPrice() {
   const sym = document.getElementById("order-symbol").value;
   const catKey = document.getElementById("order-category").value;
   let price = null;
@@ -737,6 +936,19 @@ function prefillPriceForSelected() {
     stockMeta = foundWatch;
     if (price === null) price = Number(foundWatch.latest_close);
   }
+  return { price, stockMeta };
+}
+
+function syncReadonlyMarketPriceOnly() {
+  const { price } = findCurrentSymbolMarketPrice();
+  if (price !== null && price > 0) {
+    document.getElementById("order-price").value = price;
+  }
+  updateOrderRiskPreview();
+}
+
+function prefillPriceForSelected() {
+  const { price, stockMeta } = findCurrentSymbolMarketPrice();
   if (price !== null && price > 0) {
     document.getElementById("order-price").value = price;
     const slVal = stockMeta && isFiniteNum(stockMeta.suggested_stop_loss) && Number(stockMeta.suggested_stop_loss) > 0
@@ -773,6 +985,7 @@ function prefillOrder(stock) {
   }
   updateOrderRiskPreview();
   switchTab("tab-trade");
+  switchTradeSubtab("subtab-order");
 }
 
 function updateOrderRiskPreview() {
@@ -781,15 +994,24 @@ function updateOrderRiskPreview() {
 
   const side = document.getElementById("order-side").value || "BUY";
   const symbol = document.getElementById("order-symbol").value || "";
-  const qty = Number(document.getElementById("order-qty").value);
+  const { lotMode, rawQty, shares } = getOrderActualShares();
   const price = Number(document.getElementById("order-price").value);
   const slRaw = document.getElementById("order-sl").value.trim();
   const tpRaw = document.getElementById("order-tp").value.trim();
   const sl = slRaw !== "" ? Number(slRaw) : null;
   const tp = tpRaw !== "" ? Number(tpRaw) : null;
 
-  const validOrder = Number.isFinite(qty) && qty > 0 && Number.isFinite(price) && price > 0;
-  const orderValue = validOrder ? qty * price : 0;
+  const qtyHint = document.getElementById("order-qty-hint");
+  if (qtyHint) {
+    if (shares <= 0) qtyHint.textContent = "請輸入大於 0 的整數";
+    else if (lotMode === "lot") qtyHint.textContent = `換算：${fmtMoney(shares)} 股（${rawQty} 張）`;
+    else qtyHint.textContent = `零股實際股數：${fmtMoney(shares)} 股`;
+  }
+
+  const oddOverflow = lotMode === "odd" && rawQty > 999;
+  const validOrder = shares > 0 && !oddOverflow && Number.isFinite(price) && price > 0;
+  const costs = validOrder ? calcTwCosts(symbol, side, shares, price) : null;
+  const orderValue = costs ? costs.notional : 0;
   const totalEquity = state.portfolio && isFiniteNum(state.portfolio.total_equity)
     ? Number(state.portfolio.total_equity)
     : 0;
@@ -797,6 +1019,8 @@ function updateOrderRiskPreview() {
     ? Number(state.portfolio.cash_balance)
     : null;
   const allocPct = totalEquity > 0 && validOrder ? (orderValue / totalEquity) * 100 : null;
+  const { feeDiscount } = getAccountFeeConfig();
+  const taxRateLabel = isEtfSymbol(symbol) ? "ETF 0.1%" : "個股 0.3%";
 
   let existingValue = 0;
   if (state.portfolio && Array.isArray(state.portfolio.positions) && symbol) {
@@ -814,18 +1038,27 @@ function updateOrderRiskPreview() {
     box.className = "risk-preview";
     box.replaceChildren(
       el("div", { class: "risk-preview-head" }, [
-        el("span", { text: "下單前即時風險試算" }),
-        helpTipBtn("risk_guard", "了解單標 20% 上限與停損風險"),
+        el("span", { text: "下單前即時風險與費稅試算" }),
+        helpTipBtn("tw_trade_costs", "了解手續費、證交稅與單標上限"),
       ]),
-      el("p", { class: "risk-note risk-note-ok", text: "請輸入有效的委託股數與價格，系統會即時試算佔比與停損風險。" }),
+      el("p", {
+        class: `risk-note ${oddOverflow ? "risk-note-warn" : "risk-note-ok"}`,
+        text: oddOverflow
+          ? "零股模式限輸入 1～999 股，若要買 1,000 股以上請切換為「整張」。"
+          : "請選擇標的並輸入有效數量，系統會即時試算費稅、佔比與含費稅最大虧損。",
+      }),
     );
     return;
   }
 
   let lossDisplay = "--";
   let lossSubCls = "";
+  let feeTaxSummary = "";
 
   if (side === "BUY") {
+    const estSellAtNow = calcTwCosts(symbol, "SELL", shares, price);
+    feeTaxSummary = `買手續費 ${fmtMoney(costs.fee)} 元（${formatDiscountZh(feeDiscount)}）｜ 賣出預估稅 ${fmtMoney(estSellAtNow.tax)} 元（${taxRateLabel}）`;
+
     const overSingle = allocPct !== null && allocPct > 20;
     const overCombined = !overSingle && existingValue > 0 && combinedPct !== null && combinedPct > 20;
     if (overSingle) {
@@ -842,16 +1075,18 @@ function updateOrderRiskPreview() {
       });
     }
 
-    if (cashBalance !== null && orderValue > cashBalance) {
+    const totalCashNeeded = orderValue + costs.fee;
+    if (cashBalance !== null && totalCashNeeded > cashBalance) {
       stateClass = "risk-state-danger";
       notes.push({
         cls: "risk-note-danger",
-        text: `委託總額超過可用模擬現金（剩餘 ${fmtMoney(cashBalance)} 元）`,
+        text: `委託金額加手續費（${fmtMoney(totalCashNeeded)} 元）超過可用現金（${fmtMoney(cashBalance)} 元）`,
       });
     }
 
     if (sl === null || !Number.isFinite(sl) || sl <= 0) {
-      lossDisplay = "未設定";
+      const rt = estimateRoundtripLoss(symbol, shares, price, null);
+      lossDisplay = `-${fmtMoney(rt.netMaxLoss)} 元（未設停損）`;
       lossSubCls = "risk-note-warn";
       if (!stateClass) stateClass = "risk-state-warn";
       notes.push({
@@ -864,12 +1099,16 @@ function updateOrderRiskPreview() {
       if (!stateClass) stateClass = "risk-state-warn";
       notes.push({
         cls: "risk-note-warn",
-        text: `停損價需低於買進委託價（${fmtMoney(price)} 元）才能發揮止損保護`,
+        text: `停損價需低於最新市價（${fmtMoney(price)} 元）才能發揮止損保護`,
       });
     } else {
-      const estLoss = (price - sl) * qty;
+      const rt = estimateRoundtripLoss(symbol, shares, price, sl);
       const slDistPct = ((price - sl) / price) * 100;
-      lossDisplay = `-${fmtMoney(estLoss)} 元 (-${slDistPct.toFixed(1)}%)`;
+      lossDisplay = `-${fmtMoney(rt.netMaxLoss)} 元（含費稅）`;
+      notes.push({
+        cls: "risk-note-ok",
+        text: `停損價差 -${fmtMoney(rt.priceLoss)} 元（-${slDistPct.toFixed(1)}%）＋ 買賣預估費稅 ${fmtMoney(rt.buyFee + rt.estSellFee + rt.estSellTax)} 元`,
+      });
       if (slDistPct > 15) {
         if (!stateClass) stateClass = "risk-state-warn";
         notes.push({
@@ -878,11 +1117,12 @@ function updateOrderRiskPreview() {
         });
       }
       if (tp !== null && Number.isFinite(tp) && tp > price) {
-        const estGain = (tp - price) * qty;
-        const rr = (tp - price) / (price - sl);
+        const sellAtTp = calcTwCosts(symbol, "SELL", shares, tp);
+        const netGain = (tp - price) * shares - costs.fee - sellAtTp.fee - sellAtTp.tax;
+        const rr = rt.netMaxLoss > 0 ? netGain / rt.netMaxLoss : 0;
         notes.push({
           cls: "risk-note-ok",
-          text: `若達停利預估獲利 +${fmtMoney(estGain)} 元（預估賺賠比 ${rr.toFixed(1)} : 1）`,
+          text: `若達停利預估淨賺 ${netGain >= 0 ? "+" : ""}${fmtMoney(netGain)} 元（含費稅賺賠比 ${rr.toFixed(1)} : 1）`,
         });
       }
     }
@@ -894,10 +1134,11 @@ function updateOrderRiskPreview() {
       });
     }
   } else {
-    lossDisplay = "賣出減碼";
+    feeTaxSummary = `賣手續費 ${fmtMoney(costs.fee)} 元（${formatDiscountZh(feeDiscount)}）｜ 證交稅 ${fmtMoney(costs.tax)} 元（${taxRateLabel}）`;
+    lossDisplay = `實拿 ${fmtMoney(costs.netCashDelta)} 元`;
     notes.push({
       cls: "risk-note-ok",
-      text: "賣出委託會減少持倉並釋放模擬現金（不受單標 20% 上限與冷靜鎖限制）。",
+      text: "賣出將減少持倉並扣除手續費與證交稅後入帳現金（不受 20% 上限與冷靜鎖限制）。",
     });
   }
 
@@ -910,12 +1151,12 @@ function updateOrderRiskPreview() {
   box.className = `risk-preview${stateClass ? ` ${stateClass}` : ""}`;
   box.replaceChildren(
     el("div", { class: "risk-preview-head" }, [
-      el("span", { text: "下單前即時風險試算" }),
-      helpTipBtn("risk_guard", "了解單標 20% 上限與停損試算"),
+      el("span", { text: "下單前即時風險與費稅試算" }),
+      helpTipBtn("tw_trade_costs", "了解台股費稅與單標上限"),
     ]),
     el("div", { class: "risk-preview-grid" }, [
       el("div", { class: "risk-metric" }, [
-        el("span", { text: "本次委託總金額 / 佔總資產" }),
+        el("span", { text: "委託金額 / 佔總資產" }),
         el("strong", {
           class: `mono${side === "BUY" && allocPct !== null && allocPct > 20 ? " pos" : ""}`,
           text: allocPct !== null
@@ -924,10 +1165,11 @@ function updateOrderRiskPreview() {
         }),
       ]),
       el("div", { class: "risk-metric" }, [
-        el("span", { text: side === "BUY" ? "若觸發停損預估虧損" : "預估動作" }),
+        el("span", { text: side === "BUY" ? "含費稅最大可能虧損" : "扣除費稅預估實拿" }),
         el("strong", { class: `mono ${lossSubCls}`, text: lossDisplay }),
       ]),
     ]),
+    el("div", { class: "field-hint mono", text: feeTaxSummary }),
     side === "BUY" && allocPct !== null ? el("div", { class: "risk-bar-track" }, [barFill]) : null,
     el(
       "div",
@@ -942,7 +1184,11 @@ async function removeWatchlistSymbol(symbol) {
   const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: "DELETE" });
   if (res.ok) {
     fb.textContent = `已從核心追蹤移除 ${symbol}。`;
-    renderOverview(res.data);
+    if (Number(state.accountId) !== 1) {
+      await loadOverview();
+    } else {
+      renderOverview(res.data);
+    }
     await loadRealityCheck();
   } else {
     fb.textContent = res.data.error || "移除失敗";
@@ -957,41 +1203,94 @@ function renderPortfolioTables(portfolio) {
     );
   } else {
     posBody.replaceChildren(
-      ...portfolio.positions.map((p) =>
-        el("tr", {}, [
-          el("td", { text: `${p.name} (${p.symbol})` }),
-          el("td", { class: "num", text: `${p.quantity}` }),
-          el("td", { class: "num", text: `${p.avg_cost} / ${p.current_price}` }),
+      ...portfolio.positions.map((p) => {
+        const qtyNum = Number(p.quantity || 0);
+        const qtyText = qtyNum >= 1000 && qtyNum % 1000 === 0
+          ? `${fmtMoney(qtyNum)} (${qtyNum / 1000}張)`
+          : `${fmtMoney(qtyNum)}`;
+        const netUnrealized = isFiniteNum(p.net_unrealized_pnl) ? Number(p.net_unrealized_pnl) : Number(p.unrealized_pnl || 0);
+        const netPct = isFiniteNum(p.net_unrealized_pct) ? Number(p.net_unrealized_pct) : Number(p.unrealized_pct || 0);
+        const splitText = typeof p.split_notice === "string"
+          ? p.split_notice
+          : (p.split_notice
+              ? (p.split_notice.message || `除權提醒：${p.split_notice.ex_date || ""} (${p.split_notice.ratio_text || ""})`)
+              : "");
+
+        return el("tr", {}, [
+          el("td", { class: "wrap-cell" }, [
+            el("div", { text: `${p.name} (${p.symbol})` }),
+            splitText ? el("span", { class: "pos-split-note", text: splitText }) : null,
+          ]),
+          el("td", { class: "num", text: qtyText }),
+          el("td", { class: "num", text: `${fmtMoney(p.avg_cost)} / ${fmtMoney(p.current_price)}` }),
           el("td", {
-            class: `num ${p.unrealized_pnl >= 0 ? "pos" : "neg"}`,
-            text: `${p.unrealized_pnl >= 0 ? "+" : ""}${fmtMoney(p.unrealized_pnl)} (${p.unrealized_pct}%)`,
+            class: `num ${netUnrealized >= 0 ? "pos" : "neg"}`,
+            text: `${netUnrealized >= 0 ? "+" : ""}${fmtMoney(netUnrealized)} (${netPct >= 0 ? "+" : ""}${netPct}%)`,
           }),
           el("td", { class: "num", text: `${p.stop_loss_price ?? "--"} / ${p.take_profit_price ?? "--"}` }),
-        ]),
-      ),
+        ]);
+      }),
     );
   }
 
   const ordBody = document.getElementById("orders-body");
   if (!portfolio.recent_orders.length) {
     ordBody.replaceChildren(
-      el("tr", {}, [el("td", { colspan: "6", class: "muted-text", text: "尚無下單紀錄。" })]),
+      el("tr", {}, [el("td", { colspan: "8", class: "muted-text", text: "尚無下單紀錄。" })]),
     );
   } else {
     ordBody.replaceChildren(
-      ...portfolio.recent_orders.map((o) =>
-        el("tr", {}, [
-          el("td", { class: "mono", text: o.created_at }),
+      ...portfolio.recent_orders.map((o) => {
+        const feeVal = isFiniteNum(o.fee) ? Number(o.fee) : 0;
+        const taxVal = isFiniteNum(o.tax) ? Number(o.tax) : 0;
+        const hasRealized = isFiniteNum(o.realized_pnl);
+        const rpnl = hasRealized ? Number(o.realized_pnl) : null;
+        const tags = parseMindsetTags(o.mindset_tags);
+        const noteText = String(o.journal_note || "").trim();
+        const orderId = o.order_id ?? o.id;
+
+        return el("tr", {}, [
+          el("td", { class: "mono", title: o.created_at, text: formatTaipeiShort(o.created_at) || o.created_at }),
           el("td", { class: "mono", text: o.symbol }),
-          el("td", { text: `${o.side} (${o.order_type})` }),
-          el("td", { class: "num", text: `${o.quantity} × ${o.price}` }),
-          el("td", { class: "num", text: `${fmtMoney(o.max_loss_estimate)} 元` }),
+          el("td", { text: `${o.side === "BUY" ? "買進" : "賣出"}` }),
+          el("td", { class: "num", text: `${fmtMoney(o.quantity)} × ${fmtMoney(o.price)}` }),
+          el("td", { class: "num", text: `${fmtMoney(feeVal)} / ${fmtMoney(taxVal)}` }),
+          el("td", {
+            class: `num ${hasRealized ? (rpnl >= 0 ? "pos" : "neg") : "muted-text"}`,
+            text: hasRealized ? `${rpnl >= 0 ? "+" : ""}${fmtMoney(rpnl)} 元` : "--",
+          }),
           el("td", { class: "wrap-cell" }, [
-            el("span", { class: `tag tag-${o.status}`, text: o.status }),
-            o.reject_reason ? el("span", { text: ` ${o.reject_reason}` }) : null,
+            el("div", {}, [
+              el("span", { class: `tag tag-${o.status}`, text: o.status }),
+              o.reject_reason ? el("span", { text: ` ${o.reject_reason}` }) : null,
+            ]),
+            tags.length
+              ? el(
+                  "div",
+                  { class: "blotter-tags" },
+                  tags.map((tk) => {
+                    const def = MINDSET_TAG_MAP[tk];
+                    return el("span", {
+                      class: `tag ${def && def.warn ? "tag-mindset-warn" : "tag-mindset"}`,
+                      text: def ? def.label : tk,
+                    });
+                  }),
+                )
+              : null,
+            noteText ? el("div", { class: "blotter-note", text: `筆記：${noteText}` }) : null,
           ]),
-        ]),
-      ),
+          el("td", {}, [
+            orderId
+              ? el("button", {
+                  type: "button",
+                  class: "btn btn-ghost btn-sm",
+                  text: "編輯筆記",
+                  onclick: () => openJournalModal(o),
+                })
+              : el("span", { class: "muted-text", text: "--" }),
+          ]),
+        ]);
+      }),
     );
   }
 }
@@ -1222,8 +1521,340 @@ function renderSchedules(data) {
 }
 
 async function loadOverview() {
-  const res = await api("/api/overview");
-  if (res.ok) renderOverview(res.data);
+  const res = await api(`/api/overview?account_id=${encodeURIComponent(state.accountId)}`);
+  if (res.ok) {
+    renderOverview(res.data);
+    return;
+  }
+  if (res.status === 404 && Number(state.accountId) !== 1) {
+    state.accountId = 1;
+    localStorage.setItem(ACCOUNT_STORAGE_KEY, "1");
+    const retry = await api("/api/overview?account_id=1");
+    if (retry.ok) renderOverview(retry.data);
+    await loadPerformance();
+  }
+}
+
+async function loadPerformance() {
+  const res = await api(`/api/performance?account_id=${encodeURIComponent(state.accountId)}`);
+  if (!res.ok) {
+    if (res.status === 404 && Number(state.accountId) !== 1) {
+      state.accountId = 1;
+      localStorage.setItem(ACCOUNT_STORAGE_KEY, "1");
+      const retry = await api("/api/performance?account_id=1");
+      if (retry.ok) {
+        state.performance = retry.data;
+        renderPerformance(retry.data);
+      }
+    }
+    return;
+  }
+  state.performance = res.data;
+  renderPerformance(res.data);
+}
+
+function buildPerformanceChart(snapshots) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 640;
+  const H = 220;
+  const padL = 48;
+  const padR = 20;
+  const padT = 18;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("class", "perf-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "我的含息總報酬與 0050.TW 同期報酬比較折線圖");
+
+  const myVals = snapshots.map((s) => (isFiniteNum(s.my_return_pct) ? Number(s.my_return_pct) : 0));
+  const bmVals = snapshots.map((s) => (isFiniteNum(s.benchmark_return_pct) ? Number(s.benchmark_return_pct) : null));
+  const allVals = [0, ...myVals, ...bmVals.filter((v) => v !== null)];
+  let minY = Math.min(...allVals);
+  let maxY = Math.max(...allVals);
+  const spread = maxY - minY;
+  const padVal = spread < 1 ? 2 : spread * 0.18;
+  minY -= padVal;
+  maxY += padVal;
+  const spanY = maxY - minY || 1;
+
+  const xAt = (i) => (snapshots.length === 1 ? padL + plotW / 2 : padL + (i / (snapshots.length - 1)) * plotW);
+  const yAt = (v) => padT + ((maxY - v) / spanY) * plotH;
+
+  const makeSvg = (tag, attrs) => {
+    const n = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  };
+
+  // Y 軸網格線與百分比標籤
+  const ticks = [maxY, 0, minY];
+  const seenTicks = new Set();
+  for (const tv of ticks) {
+    const rounded = Number(tv.toFixed(1));
+    if (seenTicks.has(rounded)) continue;
+    seenTicks.add(rounded);
+    const y = yAt(tv);
+    const isZero = Math.abs(tv) < 0.001;
+    svg.appendChild(makeSvg("line", {
+      x1: padL,
+      y1: y.toFixed(1),
+      x2: W - padR,
+      y2: y.toFixed(1),
+      stroke: isZero ? "var(--muted)" : "var(--border)",
+      "stroke-width": isZero ? "1.1" : "0.8",
+      "stroke-dasharray": isZero ? "4 3" : "2 3",
+    }));
+    const lbl = makeSvg("text", {
+      x: padL - 6,
+      y: (y + 3.5).toFixed(1),
+      "text-anchor": "end",
+      fill: "var(--muted)",
+      "font-size": "10",
+      "font-family": "var(--font-mono)",
+    });
+    lbl.textContent = `${rounded >= 0 ? "+" : ""}${rounded}%`;
+    svg.appendChild(lbl);
+  }
+
+  // 0050.TW 基準折線（虛線）
+  const bmPts = [];
+  snapshots.forEach((s, i) => {
+    if (bmVals[i] !== null) bmPts.push([xAt(i), yAt(bmVals[i])]);
+  });
+  if (bmPts.length >= 2) {
+    svg.appendChild(makeSvg("polyline", {
+      fill: "none",
+      stroke: "var(--warn)",
+      "stroke-width": "1.8",
+      "stroke-dasharray": "5 3",
+      points: bmPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
+    }));
+  }
+  bmPts.forEach(([x, y]) => {
+    svg.appendChild(makeSvg("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: "3.2", fill: "var(--warn)" }));
+  });
+
+  // 我的含息總報酬折線（實線）
+  const myPts = snapshots.map((s, i) => [xAt(i), yAt(myVals[i])]);
+  if (myPts.length >= 2) {
+    svg.appendChild(makeSvg("polyline", {
+      fill: "none",
+      stroke: "var(--accent)",
+      "stroke-width": "2.2",
+      points: myPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
+    }));
+  }
+  myPts.forEach(([x, y]) => {
+    svg.appendChild(makeSvg("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: "3.6", fill: "var(--accent)" }));
+  });
+
+  // X 軸日期標籤（頭、中、尾）
+  const labelIndices = snapshots.length <= 3
+    ? snapshots.map((_, i) => i)
+    : [0, Math.floor((snapshots.length - 1) / 2), snapshots.length - 1];
+  for (const idx of new Set(labelIndices)) {
+    const lbl = makeSvg("text", {
+      x: xAt(idx).toFixed(1),
+      y: H - 8,
+      "text-anchor": idx === 0 && snapshots.length > 1 ? "start" : (idx === snapshots.length - 1 && snapshots.length > 1 ? "end" : "middle"),
+      fill: "var(--muted)",
+      "font-size": "10",
+      "font-family": "var(--font-mono)",
+    });
+    lbl.textContent = String(snapshots[idx].snapshot_date || "").slice(5) || "--";
+    svg.appendChild(lbl);
+  }
+
+  return svg;
+}
+
+function renderPerformance(d) {
+  if (!d) return;
+  const snapshots = Array.isArray(d.snapshots) ? d.snapshots : [];
+  const latestSnap = snapshots.length ? snapshots[snapshots.length - 1] : null;
+  const myRet = latestSnap && isFiniteNum(latestSnap.my_return_pct)
+    ? Number(latestSnap.my_return_pct)
+    : (state.portfolio && isFiniteNum(state.portfolio.total_return_with_div_pct) ? Number(state.portfolio.total_return_with_div_pct) : 0);
+  const bmRet = latestSnap && isFiniteNum(latestSnap.benchmark_return_pct)
+    ? Number(latestSnap.benchmark_return_pct)
+    : null;
+  const alpha = bmRet !== null ? myRet - bmRet : null;
+  const cumDivs = isFiniteNum(d.cumulative_dividends)
+    ? Number(d.cumulative_dividends)
+    : (latestSnap && isFiniteNum(latestSnap.cumulative_dividends)
+        ? Number(latestSnap.cumulative_dividends)
+        : (state.portfolio && isFiniteNum(state.portfolio.cumulative_dividends) ? Number(state.portfolio.cumulative_dividends) : 0));
+
+  const kpiRow = document.getElementById("perf-kpi-row");
+  if (kpiRow) {
+    kpiRow.replaceChildren(
+      el("div", { class: "perf-kpi-card" }, [
+        el("span", { text: "我的含息總報酬" }),
+        el("strong", {
+          class: `mono ${myRet > 0 ? "pos" : (myRet < 0 ? "neg" : "")}`,
+          text: `${myRet >= 0 ? "+" : ""}${myRet.toFixed(2)}%`,
+        }),
+      ]),
+      el("div", { class: "perf-kpi-card" }, [
+        el("span", { text: "0050.TW 同期報酬" }),
+        el("strong", {
+          class: `mono ${bmRet !== null ? (bmRet > 0 ? "pos" : (bmRet < 0 ? "neg" : "")) : ""}`,
+          text: bmRet !== null ? `${bmRet >= 0 ? "+" : ""}${bmRet.toFixed(2)}%` : "--",
+        }),
+      ]),
+      el("div", { class: "perf-kpi-card" }, [
+        el("span", { text: "相對大盤超額報酬" }),
+        el("strong", {
+          class: `mono ${alpha !== null ? (alpha > 0 ? "pos" : (alpha < 0 ? "neg" : "")) : ""}`,
+          text: alpha !== null ? `${alpha >= 0 ? "+" : ""}${alpha.toFixed(2)}%` : "--",
+        }),
+      ]),
+      el("div", { class: "perf-kpi-card" }, [
+        el("span", { text: "累計現金股利入帳" }),
+        el("strong", { class: "mono", text: `${fmtMoney(cumDivs)} 元` }),
+      ]),
+    );
+  }
+
+  const chartWrap = document.getElementById("perf-chart-wrap");
+  if (chartWrap) {
+    if (!snapshots.length) {
+      chartWrap.replaceChildren(
+        el("p", { class: "muted-text", text: "尚無每日績效快照，執行模擬交易或更新行情後系統將自動建立第一筆基準點。" }),
+      );
+    } else {
+      chartWrap.replaceChildren(
+        el("div", { class: "perf-legend" }, [
+          el("div", { class: "perf-legend-items" }, [
+            el("span", { class: "perf-legend-item" }, [
+              el("span", { class: "legend-swatch legend-swatch-my" }),
+              el("span", { text: `我的含息總報酬 (${myRet >= 0 ? "+" : ""}${myRet.toFixed(2)}%)` }),
+            ]),
+            el("span", { class: "perf-legend-item" }, [
+              el("span", { class: "legend-swatch legend-swatch-bm" }),
+              el("span", { text: `0050.TW 同期報酬 (${bmRet !== null ? `${bmRet >= 0 ? "+" : ""}${bmRet.toFixed(2)}%` : "--"})` }),
+            ]),
+          ]),
+          el("span", { class: "mono", text: `累計 ${snapshots.length} 個交易日快照` }),
+        ]),
+        buildPerformanceChart(snapshots),
+        snapshots.length === 1
+          ? el("p", {
+              class: "perf-chart-note",
+              text: `目前累計 1 個交易日快照（${snapshots[0].snapshot_date}），後續每日自動記錄後將連成完整雙折線走勢。`,
+            })
+          : null,
+      );
+    }
+  }
+
+  // 心態勝率排行榜
+  const insightEl = document.getElementById("mindset-insight");
+  const insightText = d.journal_insight || d.mindset_insight || (d.mindset_summary && d.mindset_summary.insight) || "";
+  if (insightEl) {
+    insightEl.textContent = insightText || "尚無足夠的平倉復盤資料，賣出平倉並標記心態後即可看到「哪種心態最容易賠錢」白話診斷。";
+  }
+
+  const statsBody = document.getElementById("mindset-stats-body");
+  if (statsBody) {
+    let rawStats = d.mindset_stats || (d.mindset_summary && d.mindset_summary.stats) || [];
+    if (!Array.isArray(rawStats) && typeof rawStats === "object") {
+      rawStats = Object.entries(rawStats).map(([k, v]) => ({ tag: k, ...v }));
+    }
+    if (!rawStats.length) {
+      statsBody.replaceChildren(
+        el("tr", {}, [el("td", { colspan: "5", class: "muted-text", text: "尚無含心態標籤的平倉統計紀錄。" })]),
+      );
+    } else {
+      statsBody.replaceChildren(
+        ...rawStats.map((row) => {
+          const tagKey = row.tag || row.key || "";
+          const def = MINDSET_TAG_MAP[tagKey];
+          const label = row.label || (def ? def.label : tagKey);
+          const totalPnl = isFiniteNum(row.total_pnl) ? Number(row.total_pnl) : 0;
+          const avgPnl = isFiniteNum(row.avg_pnl) ? Number(row.avg_pnl) : 0;
+          const winRate = isFiniteNum(row.win_rate_pct) ? Number(row.win_rate_pct) : 0;
+          return el("tr", {}, [
+            el("td", {}, [
+              el("span", {
+                class: `tag ${def && def.warn ? "tag-mindset-warn" : "tag-mindset"}`,
+                text: label,
+              }),
+            ]),
+            el("td", { class: "num", text: `${row.trades ?? 0}` }),
+            el("td", { class: "num", text: `${winRate.toFixed(1)}%` }),
+            el("td", {
+              class: `num ${totalPnl > 0 ? "pos" : (totalPnl < 0 ? "neg" : "")}`,
+              text: `${totalPnl >= 0 ? "+" : ""}${fmtMoney(totalPnl)} 元`,
+            }),
+            el("td", {
+              class: `num ${avgPnl > 0 ? "pos" : (avgPnl < 0 ? "neg" : "")}`,
+              text: `${avgPnl >= 0 ? "+" : ""}${fmtMoney(avgPnl)} 元`,
+            }),
+          ]);
+        }),
+      );
+    }
+  }
+
+  // 除權提醒與現金股利明細
+  const splitBox = document.getElementById("split-notices-box");
+  const splits = Array.isArray(d.split_notices) ? d.split_notices : [];
+  if (splitBox) {
+    if (splits.length) {
+      splitBox.classList.remove("hidden");
+      splitBox.replaceChildren(
+        el("strong", { text: "近期持倉除權 / 股票分割提醒（本系統僅提醒不自動變動股數）" }),
+        el(
+          "ul",
+          {},
+          splits.map((sp) =>
+            el("li", {
+              text: typeof sp === "string"
+                ? sp
+                : (sp.message || `${sp.symbol} 於 ${sp.ex_date || "--"} 有除權／分割事件（比例 ${sp.ratio_text || sp.amount || "--"}），請留意參考價位調整。`),
+            }),
+          ),
+        ),
+      );
+    } else {
+      splitBox.classList.add("hidden");
+      splitBox.replaceChildren();
+    }
+  }
+
+  const divBody = document.getElementById("dividends-body");
+  const dividends = Array.isArray(d.dividends) ? d.dividends : [];
+  if (divBody) {
+    if (!dividends.length) {
+      divBody.replaceChildren(
+        el("tr", {}, [
+          el("td", {
+            colspan: "6",
+            class: "muted-text",
+            text: "目前尚無入帳現金股利。若於除息日前持有配息標的，點擊上方「同步除權息與股利」將自動結算入帳。",
+          }),
+        ]),
+      );
+    } else {
+      divBody.replaceChildren(
+        ...dividends.map((dv) =>
+          el("tr", {}, [
+            el("td", { class: "mono", text: dv.ex_date || "--" }),
+            el("td", { class: "mono", text: dv.symbol || "--" }),
+            el("td", { class: "num", text: `${fmtMoney(dv.shares || 0)}` }),
+            el("td", { class: "num", text: `${fmtMoney(dv.cash_per_share || 0)} 元` }),
+            el("td", { class: "num pos", text: `+${fmtMoney(dv.total_cash || 0)} 元` }),
+            el("td", { class: "mono", text: formatTaipeiShort(dv.credited_at) || dv.credited_at || "--" }),
+          ]),
+        ),
+      );
+    }
+  }
 }
 
 async function loadSchedules() {
@@ -1313,22 +1944,155 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === tabId));
 }
 
+function switchTradeSubtab(subtabId) {
+  document.querySelectorAll(".subtab-btn").forEach((b) => {
+    const active = b.dataset.subtab === subtabId;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === subtabId));
+  if (subtabId === "subtab-perf" || subtabId === "subtab-review") {
+    loadPerformance();
+  }
+}
+
+function renderMindsetChips(containerId, selectedKeys = []) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  const selected = new Set(parseMindsetTags(selectedKeys));
+  wrap.replaceChildren(
+    ...MINDSET_TAG_DEFS.map((t) => {
+      const btn = el("button", {
+        type: "button",
+        class: `mindset-chip${t.warn ? " mindset-chip-warn" : ""}${selected.has(t.key) ? " selected" : ""}`,
+        "data-mindset-key": t.key,
+        "aria-pressed": selected.has(t.key) ? "true" : "false",
+        text: t.label,
+        onclick: () => {
+          const isNow = !btn.classList.contains("selected");
+          btn.classList.toggle("selected", isNow);
+          btn.setAttribute("aria-pressed", isNow ? "true" : "false");
+        },
+      });
+      return btn;
+    }),
+  );
+}
+
+function readSelectedMindsetChips(containerId) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return [];
+  return [...wrap.querySelectorAll(".mindset-chip.selected")].map((b) => b.dataset.mindsetKey).filter(Boolean);
+}
+
 function openConfirmModal(orderPayload, check) {
   state.pendingOrder = orderPayload;
+  state.pendingCheck = check;
+  const cb = check.cost_breakdown || {};
+  const fillPrice = isFiniteNum(cb.market_price) ? Number(cb.market_price) : Number(orderPayload.price);
+  const shares = isFiniteNum(orderPayload.quantity) ? Number(orderPayload.quantity) : 0;
+  const notional = isFiniteNum(cb.notional) ? Number(cb.notional) : shares * fillPrice;
   const sideZh = orderPayload.side === "BUY" ? "買進" : "賣出";
+
   document.getElementById("modal-summary").textContent =
-    `準備${sideZh} ${orderPayload.symbol} 共 ${orderPayload.quantity} 股，單價 ${orderPayload.price} 元（委託總額 ${fmtMoney(orderPayload.quantity * orderPayload.price)} 元）。`;
+    `準備以最新市價 ${fmtMoney(fillPrice)} 元${sideZh} ${orderPayload.symbol} 共 ${fmtMoney(shares)} 股（委託總額 ${fmtMoney(notional)} 元）。`;
   document.getElementById("modal-max-loss").textContent = `${fmtMoney(check.max_loss_estimate)} 元`;
+
+  const localCost = calcTwCosts(orderPayload.symbol, orderPayload.side, shares, fillPrice);
+  const localRt = estimateRoundtripLoss(
+    orderPayload.symbol,
+    shares,
+    fillPrice,
+    isFiniteNum(orderPayload.stop_loss_price) ? Number(orderPayload.stop_loss_price) : null,
+  );
+  const fee = isFiniteNum(cb.fee) ? Number(cb.fee) : localCost.fee;
+  const tax = isFiniteNum(cb.tax) ? Number(cb.tax) : localCost.tax;
+  const estSellFee = isFiniteNum(cb.est_sell_fee) ? Number(cb.est_sell_fee) : localRt.estSellFee;
+  const estSellTax = isFiniteNum(cb.est_sell_tax) ? Number(cb.est_sell_tax) : localRt.estSellTax;
+  const netMaxLoss = isFiniteNum(cb.net_max_loss_estimate)
+    ? Number(cb.net_max_loss_estimate)
+    : (orderPayload.side === "BUY" ? localRt.netMaxLoss : fee + tax);
+
+  const costBox = document.getElementById("modal-cost-breakdown");
+  if (costBox) {
+    costBox.replaceChildren(
+      el("div", { class: "modal-cost-row" }, [
+        el("span", { text: orderPayload.side === "BUY" ? "買進手續費" : "賣出手續費" }),
+        el("strong", { class: "mono", text: `${fmtMoney(fee)} 元` }),
+      ]),
+      el("div", { class: "modal-cost-row" }, [
+        el("span", { text: orderPayload.side === "SELL" ? "賣出證交稅" : "停損賣出預估費 / 稅" }),
+        el("strong", {
+          class: "mono",
+          text: orderPayload.side === "SELL"
+            ? `${fmtMoney(tax)} 元`
+            : `${fmtMoney(estSellFee)} / ${fmtMoney(estSellTax)} 元`,
+        }),
+      ]),
+      el("div", { class: "modal-cost-row", style: "grid-column: 1 / -1;" }, [
+        el("span", { text: orderPayload.side === "BUY" ? "含費稅真實最大虧損估算" : "本次交易費稅合計" }),
+        el("strong", { class: "mono pos", text: `${fmtMoney(netMaxLoss)} 元` }),
+      ]),
+    );
+  }
 
   const list = document.getElementById("modal-reasons");
   list.replaceChildren(...(check.reasons || []).map((r) => el("li", { text: r })));
+
+  renderMindsetChips("modal-mindset-chips", []);
+  const noteInput = document.getElementById("modal-journal-note");
+  if (noteInput) noteInput.value = "";
+
   document.getElementById("confirm-modal").classList.remove("hidden");
   document.getElementById("modal-confirm").focus();
 }
 
 function closeConfirmModal() {
   state.pendingOrder = null;
+  state.pendingCheck = null;
   document.getElementById("confirm-modal").classList.add("hidden");
+}
+
+function openAccountModal() {
+  document.getElementById("new-account-name").value = "";
+  document.getElementById("new-account-capital").value = "300000";
+  document.getElementById("new-account-feedback").textContent = "";
+  document.getElementById("account-modal").classList.remove("hidden");
+  document.getElementById("new-account-name").focus();
+}
+
+function closeAccountModal() {
+  document.getElementById("account-modal").classList.add("hidden");
+}
+
+function openJournalModal(order) {
+  state.editingOrderId = order.order_id ?? order.id;
+  const sideZh = order.side === "BUY" ? "買進" : "賣出";
+  document.getElementById("journal-modal-meta").textContent =
+    `單號 #${state.editingOrderId} · ${order.symbol} ${sideZh} ${fmtMoney(order.quantity)} 股 @ ${fmtMoney(order.price)} 元`;
+  renderMindsetChips("journal-mindset-chips", parseMindsetTags(order.mindset_tags));
+  document.getElementById("journal-edit-note").value = order.journal_note || "";
+  document.getElementById("journal-edit-feedback").textContent = "";
+  document.getElementById("journal-modal").classList.remove("hidden");
+  document.getElementById("journal-edit-note").focus();
+}
+
+function closeJournalModal() {
+  state.editingOrderId = null;
+  document.getElementById("journal-modal").classList.add("hidden");
+}
+
+function openResetAccountModal() {
+  const cap = Number(document.getElementById("acct-reset-capital").value);
+  const acctName = state.currentAccount?.name || `帳戶 #${state.accountId}`;
+  document.getElementById("reset-modal-summary").textContent =
+    `即將重設「${acctName}」初始本金為 ${fmtMoney(cap)} 元，並清空該帳戶的所有持倉、委託紀錄、股利與績效快照（其他帳戶不受影響）。確定要繼續嗎？`;
+  document.getElementById("reset-account-modal").classList.remove("hidden");
+  document.getElementById("reset-modal-cancel").focus();
+}
+
+function closeResetAccountModal() {
+  document.getElementById("reset-account-modal").classList.add("hidden");
 }
 
 function renderForecastResult(d) {
@@ -1426,11 +2190,185 @@ function wireEvents() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  document.querySelectorAll(".subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTradeSubtab(btn.dataset.subtab));
+  });
+
+  // 多帳戶切換與新建帳戶
+  document.getElementById("account-select").addEventListener("change", async (e) => {
+    const nextId = Number(e.target.value);
+    if (!Number.isFinite(nextId) || nextId <= 0) return;
+    state.accountId = nextId;
+    localStorage.setItem(ACCOUNT_STORAGE_KEY, String(nextId));
+    await Promise.all([loadOverview(), loadPerformance()]);
+  });
+
+  document.getElementById("btn-new-account").addEventListener("click", openAccountModal);
+  document.getElementById("account-modal-cancel").addEventListener("click", closeAccountModal);
+  const accountModal = document.getElementById("account-modal");
+  accountModal.addEventListener("click", (ev) => {
+    if (ev.target === accountModal) closeAccountModal();
+  });
+  document.querySelectorAll("[data-capital-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById("new-account-capital").value = btn.dataset.capitalPreset;
+    });
+  });
+  document.getElementById("new-account-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = document.getElementById("new-account-feedback");
+    const name = document.getElementById("new-account-name").value.trim();
+    const initialCapital = Number(document.getElementById("new-account-capital").value);
+    if (!name || !Number.isFinite(initialCapital) || initialCapital < 10000) {
+      fb.textContent = "請輸入帳戶名稱與有效初始本金（至少 10,000 元）。";
+      return;
+    }
+    const res = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify({ name, initial_cash: initialCapital }),
+    });
+    if (res.ok && res.data) {
+      const created = res.data.account || res.data;
+      if (created && created.id) {
+        state.accountId = Number(created.id);
+        localStorage.setItem(ACCOUNT_STORAGE_KEY, String(state.accountId));
+      }
+      closeAccountModal();
+      await Promise.all([loadOverview(), loadPerformance()]);
+    } else {
+      fb.textContent = res.data?.error || "建立帳戶失敗";
+    }
+  });
+
+  // 帳戶設定、重設本金與復盤筆記
+  const discountInput = document.getElementById("acct-set-discount");
+  discountInput.addEventListener("input", () => {
+    document.getElementById("acct-discount-zh").textContent = `（${formatDiscountZh(discountInput.value)}）`;
+  });
+  document.getElementById("account-settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = document.getElementById("acct-settings-feedback");
+    const payload = {
+      name: document.getElementById("acct-set-name").value.trim(),
+      fee_discount: Number(document.getElementById("acct-set-discount").value),
+      min_fee_lot: Number(document.getElementById("acct-set-min-lot").value),
+      min_fee_odd: Number(document.getElementById("acct-set-min-odd").value),
+    };
+    const res = await api(`/api/accounts/${encodeURIComponent(state.accountId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      fb.textContent = "已儲存帳戶手續費與名稱設定！";
+      await Promise.all([loadOverview(), loadPerformance()]);
+    } else {
+      fb.textContent = `儲存失敗：${res.data?.error || "請確認輸入值"}`;
+    }
+  });
+
+  document.querySelectorAll("[data-reset-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById("acct-reset-capital").value = btn.dataset.resetPreset;
+    });
+  });
+  document.getElementById("btn-open-reset-modal").addEventListener("click", () => {
+    const cap = Number(document.getElementById("acct-reset-capital").value);
+    const fb = document.getElementById("acct-reset-feedback");
+    if (!Number.isFinite(cap) || cap < 10000) {
+      fb.textContent = "請輸入至少 10,000 元的重設本金。";
+      return;
+    }
+    fb.textContent = "";
+    openResetAccountModal();
+  });
+  const resetModal = document.getElementById("reset-account-modal");
+  document.getElementById("reset-modal-cancel").addEventListener("click", closeResetAccountModal);
+  resetModal.addEventListener("click", (ev) => {
+    if (ev.target === resetModal) closeResetAccountModal();
+  });
+  document.getElementById("reset-modal-confirm").addEventListener("click", async () => {
+    const cap = Number(document.getElementById("acct-reset-capital").value);
+    closeResetAccountModal();
+    const fb = document.getElementById("acct-reset-feedback");
+    const res = await api(`/api/accounts/${encodeURIComponent(state.accountId)}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ initial_cash: cap }),
+    });
+    if (res.ok) {
+      fb.textContent = `已重設帳戶本金為 ${fmtMoney(cap)} 元並清空歷史紀錄。`;
+      if (res.data && res.data.overview) {
+        renderOverview(res.data.overview);
+        await loadPerformance();
+      } else {
+        await Promise.all([loadOverview(), loadPerformance()]);
+      }
+    } else {
+      fb.textContent = `重設失敗：${res.data?.error || "請稍後再試"}`;
+    }
+  });
+
+  document.getElementById("btn-refresh-perf").addEventListener("click", loadPerformance);
+
+  document.getElementById("btn-sync-dividends").addEventListener("click", async () => {
+    const fb = document.getElementById("dividend-sync-feedback");
+    fb.textContent = "正在向市場查詢近期除權息與現金股利...";
+    const res = await api("/api/dividends/sync", {
+      method: "POST",
+      body: JSON.stringify({ account_id: state.accountId }),
+    });
+    if (res.ok) {
+      const credited = Array.isArray(res.data?.newly_credited)
+        ? res.data.newly_credited.length
+        : (res.data?.credited_count ?? 0);
+      const totalCash = isFiniteNum(res.data?.credited_total_cash)
+        ? Number(res.data.credited_total_cash)
+        : 0;
+      const errCount = res.data?.fetch_errors ? Object.keys(res.data.fetch_errors).length : 0;
+      const errSuffix = errCount > 0 ? `（另有 ${errCount} 檔暫無法抓取除權息）` : "";
+      fb.textContent = credited > 0
+        ? `同步完成：新入帳 ${credited} 筆現金股利（共 +${fmtMoney(totalCash)} 元）！${errSuffix}`
+        : `同步完成：目前無新增符合條件的未入帳股利。${errSuffix}`;
+      if (res.data?.performance) {
+        state.performance = res.data.performance;
+        renderPerformance(res.data.performance);
+      }
+      await loadOverview();
+      if (!res.data?.performance) await loadPerformance();
+    } else {
+      fb.textContent = `同步失敗：${res.data?.error || "請稍後再試"}`;
+    }
+  });
+
+  const journalModal = document.getElementById("journal-modal");
+  document.getElementById("journal-modal-cancel").addEventListener("click", closeJournalModal);
+  journalModal.addEventListener("click", (ev) => {
+    if (ev.target === journalModal) closeJournalModal();
+  });
+  document.getElementById("journal-edit-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.editingOrderId) return;
+    const fb = document.getElementById("journal-edit-feedback");
+    const tags = readSelectedMindsetChips("journal-mindset-chips");
+    const note = document.getElementById("journal-edit-note").value.trim();
+    const res = await api(`/api/orders/${encodeURIComponent(state.editingOrderId)}/journal`, {
+      method: "PUT",
+      body: JSON.stringify({ mindset_tags: tags, journal_note: note }),
+    });
+    if (res.ok) {
+      closeJournalModal();
+      await Promise.all([loadOverview(), loadPerformance()]);
+    } else {
+      fb.textContent = res.data?.error || "儲存筆記失敗";
+    }
+  });
+
   document.getElementById("order-group").addEventListener("change", () => populateOrderCategories());
   document.getElementById("order-category").addEventListener("change", () => loadOrderSymbolsForCategory());
   document.getElementById("order-symbol").addEventListener("change", prefillPriceForSelected);
   document.getElementById("side-buy-btn").addEventListener("click", () => setOrderSide("BUY"));
   document.getElementById("side-sell-btn").addEventListener("click", () => setOrderSide("SELL"));
+  document.getElementById("lot-mode-lot").addEventListener("click", () => setLotMode("lot"));
+  document.getElementById("lot-mode-odd").addEventListener("click", () => setLotMode("odd"));
   ["order-qty", "order-price", "order-sl", "order-tp"].forEach((id) => {
     const input = document.getElementById(id);
     if (input) {
@@ -1471,7 +2409,11 @@ function wireEvents() {
       fb.textContent = "已新增至核心追蹤清單！";
       const stocks = res.data.stocks || [];
       if (stocks.length) state.selectedSymbol = stocks[stocks.length - 1].symbol;
-      renderOverview(res.data);
+      if (Number(state.accountId) !== 1) {
+        await loadOverview();
+      } else {
+        renderOverview(res.data);
+      }
       await loadRealityCheck();
     } else {
       fb.textContent = res.data.error || "新增失敗";
@@ -1484,8 +2426,12 @@ function wireEvents() {
       body: JSON.stringify({ source: e.target.value }),
     });
     if (res.ok) {
-      renderOverview(res.data);
-      await loadRealityCheck();
+      if (Number(state.accountId) !== 1) {
+        await loadOverview();
+      } else {
+        renderOverview(res.data);
+      }
+      await Promise.all([loadRealityCheck(), loadPerformance()]);
     } else {
       const notice = document.getElementById("source-notice-banner");
       notice.textContent = res.data.error || "切換資料源失敗";
@@ -1542,10 +2488,18 @@ function wireEvents() {
   document.getElementById("order-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = document.getElementById("order-feedback");
+    const { lotMode, rawQty, shares } = getOrderActualShares();
+    if (shares <= 0 || (lotMode === "odd" && rawQty > 999)) {
+      fb.textContent = lotMode === "odd" ? "零股請輸入 1～999 股。" : "請輸入至少 1 張以上。";
+      return;
+    }
     const payload = {
+      account_id: state.accountId,
       symbol: document.getElementById("order-symbol").value,
       side: document.getElementById("order-side").value,
-      quantity: Number(document.getElementById("order-qty").value),
+      lot_mode: lotMode,
+      ...(lotMode === "lot" ? { lots: rawQty } : {}),
+      quantity: shares,
       price: Number(document.getElementById("order-price").value),
       stop_loss_price: document.getElementById("order-sl").value || null,
       take_profit_price: document.getElementById("order-tp").value || null,
@@ -1572,6 +2526,18 @@ function wireEvents() {
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
+    if (!document.getElementById("reset-account-modal").classList.contains("hidden")) {
+      closeResetAccountModal();
+      return;
+    }
+    if (!document.getElementById("journal-modal").classList.contains("hidden")) {
+      closeJournalModal();
+      return;
+    }
+    if (!document.getElementById("account-modal").classList.contains("hidden")) {
+      closeAccountModal();
+      return;
+    }
     const gModal = document.getElementById("glossary-modal");
     if (gModal && !gModal.classList.contains("hidden")) {
       closeGlossary();
@@ -1582,28 +2548,41 @@ function wireEvents() {
 
   document.getElementById("modal-confirm").addEventListener("click", async () => {
     if (!state.pendingOrder) return;
-    const payload = { ...state.pendingOrder, confirmed_by_user: true };
+    const mindsetTags = readSelectedMindsetChips("modal-mindset-chips");
+    const journalNote = (document.getElementById("modal-journal-note")?.value || "").trim();
+    const payload = {
+      ...state.pendingOrder,
+      mindset_tags: mindsetTags,
+      journal_note: journalNote,
+      confirmed_by_user: true,
+    };
     closeConfirmModal();
 
     const fb = document.getElementById("order-feedback");
     const res = await api("/api/orders", { method: "POST", body: JSON.stringify(payload) });
     if (res.ok && res.data.ok) {
-      fb.textContent = `模擬下單成功（單號 #${res.data.order.order_id}）！`;
+      const ord = res.data.order || {};
+      const feePart = isFiniteNum(ord.fee) ? `，手續費 ${fmtMoney(ord.fee)} 元` : "";
+      const taxPart = isFiniteNum(ord.tax) && Number(ord.tax) > 0 ? `、證交稅 ${fmtMoney(ord.tax)} 元` : "";
+      fb.textContent = `模擬下單成功（單號 #${ord.order_id}，市價 ${fmtMoney(ord.price)} 元${feePart}${taxPart}）！`;
     } else {
       const reasons = res.data.check?.reasons?.join("；") || res.data.error || "下單未通過";
       fb.textContent = `無法下單：${reasons}`;
     }
-    await loadOverview();
+    await Promise.all([loadOverview(), loadPerformance()]);
   });
 
   document.getElementById("btn-check-triggers").addEventListener("click", async () => {
     const fb = document.getElementById("order-feedback");
-    const res = await api("/api/positions/check-triggers", { method: "POST" });
+    const res = await api("/api/positions/check-triggers", {
+      method: "POST",
+      body: JSON.stringify({ account_id: state.accountId }),
+    });
     if (res.ok) {
       fb.textContent = res.data.triggered.length
         ? `已自動觸發 ${res.data.triggered.length} 筆停損/停利單！`
         : "目前持倉尚未觸及停損或停利價格。";
-      await loadOverview();
+      await Promise.all([loadOverview(), loadPerformance()]);
     }
   });
 
@@ -1768,6 +2747,7 @@ async function loadCategoryQuotes(categoryKey, refresh = false) {
               await loadOrderSymbolsForCategory(item.symbol);
               setOrderSide("BUY");
               switchTab("tab-trade");
+              switchTradeSubtab("subtab-order");
             },
           }) : el("span", { class: "muted-text", text: "--" }),
         ]),
@@ -1910,6 +2890,9 @@ async function refreshAllLiveViews() {
   flashSyncIndicators();
   try {
     const tasks = [loadOverview(), loadSchedules(), loadRealityCheck()];
+    if (document.getElementById("tab-trade").classList.contains("active")) {
+      tasks.push(loadPerformance());
+    }
     if (document.getElementById("tab-classes").classList.contains("active") && state.selectedCategoryKey) {
       tasks.push(loadCategoryQuotes(state.selectedCategoryKey, true));
     }
@@ -1973,7 +2956,7 @@ async function pollLiveStatus() {
 document.addEventListener("DOMContentLoaded", async () => {
   wireEvents();
   state.initialOverviewLoadedAt = Date.now();
-  await Promise.all([loadOverview(), loadSchedules(), loadRealityCheck(), loadClasses(), pollLiveStatus()]);
+  await Promise.all([loadOverview(), loadPerformance(), loadSchedules(), loadRealityCheck(), loadClasses(), pollLiveStatus()]);
   setInterval(renderLiveSyncStatus, 1000);
   setInterval(pollLiveStatus, 5000);
 });

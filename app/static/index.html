@@ -98,27 +98,40 @@
         <section id="source-notice-banner" class="banner banner-warn hidden" role="status"></section>
         <section id="lockout-banner" class="banner banner-danger hidden" role="alert"></section>
 
-        <!-- 帳戶摘要條（單一橫列分隔線設計） -->
-        <section class="account-strip" aria-label="模擬帳戶摘要">
-          <div class="strip-cell">
-            <span class="strip-label">模擬總資產</span>
-            <strong id="kpi-equity" class="strip-value mono">--</strong>
-            <span id="kpi-return" class="strip-sub mono">--</span>
+        <!-- 帳戶摘要條（多帳戶切換 + 單一橫列分隔線設計） -->
+        <section class="account-strip-shell" aria-label="模擬帳戶摘要">
+          <div class="account-strip-bar">
+            <div class="account-switcher">
+              <label for="account-select" class="account-switcher-label">模擬帳戶</label>
+              <select id="account-select" class="account-select" aria-label="切換模擬帳戶">
+                <option value="1">載入帳戶中...</option>
+              </select>
+              <button id="btn-new-account" class="btn btn-ghost btn-sm" type="button">+ 新建帳戶</button>
+            </div>
+            <span id="account-rules-pill" class="mono-pill">手續費 2.8折 · 整張低消 20 / 零股 1 元</span>
           </div>
-          <div class="strip-cell">
-            <span class="strip-label">可用模擬現金</span>
-            <strong id="kpi-cash" class="strip-value mono">--</strong>
-            <span class="strip-sub strip-sub-help">單標配置上限 20% <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解單標上限 20% 與冷靜鎖">?</button></span>
-          </div>
-          <div class="strip-cell">
-            <span class="strip-label">今日已實現損益</span>
-            <strong id="kpi-pnl" class="strip-value mono">--</strong>
-            <span class="strip-sub strip-sub-help">單日 -5% 啟動冷靜鎖 <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解冷靜鎖保護機制">?</button></span>
-          </div>
-          <div class="strip-cell">
-            <span class="strip-label">市場平均健康度</span>
-            <strong id="kpi-health" class="strip-value mono">--</strong>
-            <span id="kpi-health-note" class="strip-sub">--</span>
+          <div class="account-strip">
+            <div class="strip-cell">
+              <span class="strip-label">模擬總資產</span>
+              <strong id="kpi-equity" class="strip-value mono">--</strong>
+              <span id="kpi-return" class="strip-sub mono">--</span>
+              <span id="kpi-dividends" class="strip-sub mono">累計現金股利 0 元</span>
+            </div>
+            <div class="strip-cell">
+              <span class="strip-label">可用模擬現金</span>
+              <strong id="kpi-cash" class="strip-value mono">--</strong>
+              <span class="strip-sub strip-sub-help">單標配置上限 20% <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解單標上限 20% 與冷靜鎖">?</button></span>
+            </div>
+            <div class="strip-cell">
+              <span class="strip-label">今日已實現損益</span>
+              <strong id="kpi-pnl" class="strip-value mono">--</strong>
+              <span class="strip-sub strip-sub-help">單日 -5% 啟動冷靜鎖 <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解冷靜鎖保護機制">?</button></span>
+            </div>
+            <div class="strip-cell">
+              <span class="strip-label">市場平均健康度</span>
+              <strong id="kpi-health" class="strip-value mono">--</strong>
+              <span id="kpi-health-note" class="strip-sub">--</span>
+            </div>
           </div>
         </section>
 
@@ -267,116 +280,279 @@
           </div>
         </section>
 
-        <!-- 分頁 3：模擬交易 -->
+        <!-- 分頁 3：模擬交易（3 個子頁籤） -->
         <section id="tab-trade" class="tab-panel">
-          <div class="trade-split">
-            <section class="panel">
-              <h2>防呆委託下單單據</h2>
-              <p class="muted-text" style="margin-bottom: 14px;">送單前顯示最大可能虧損，並檢查 20% 單標上限與頻繁交易冷靜鎖。</p>
-              <form id="order-form" class="form-stack">
-                <div class="form-row">
-                  <label class="field">
-                    <span>類股分組</span>
-                    <select id="order-group">
-                      <option value="">全部類別</option>
-                      <option value="__watchlist__">核心自選清單</option>
-                      <option value="上市">上市類股</option>
-                      <option value="上櫃">上櫃類股</option>
-                      <option value="興櫃">興櫃類股</option>
-                      <option value="概念股">概念股</option>
-                      <option value="集團股">集團股</option>
-                      <option value="電子產業">電子產業</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>選擇類別</span>
-                    <select id="order-category"></select>
-                  </label>
-                </div>
+          <div id="trade-subtabs" class="subtabs" role="tablist" aria-label="模擬交易功能子頁籤">
+            <button class="subtab-btn active" data-subtab="subtab-order" type="button" role="tab" aria-selected="true">下單與持倉</button>
+            <button class="subtab-btn" data-subtab="subtab-perf" type="button" role="tab" aria-selected="false">績效曲線與帳戶設定</button>
+            <button class="subtab-btn" data-subtab="subtab-review" type="button" role="tab" aria-selected="false">復盤與股利</button>
+          </div>
 
-                <label class="field">
-                  <span>股票代碼</span>
-                  <select id="order-symbol" required></select>
-                </label>
-
-                <div class="field">
-                  <span>買賣方向</span>
-                  <input id="order-side" type="hidden" value="BUY" />
-                  <div class="segmented" role="group" aria-label="買賣方向">
-                    <button id="side-buy-btn" class="seg-btn active-buy" type="button">買進 (BUY)</button>
-                    <button id="side-sell-btn" class="seg-btn" type="button">賣出 (SELL)</button>
+          <!-- 子頁籤 1：下單與持倉 -->
+          <div id="subtab-order" class="subtab-panel active">
+            <div class="trade-split">
+              <section class="panel">
+                <h2>防呆委託下單單據</h2>
+                <p class="muted-text" style="margin-bottom: 14px;">採台股最新市價防作弊成交，自動計入手續費與證交稅，並檢查 20% 單標上限與冷靜鎖。</p>
+                <form id="order-form" class="form-stack">
+                  <div class="form-row">
+                    <label class="field">
+                      <span>類股分組</span>
+                      <select id="order-group">
+                        <option value="">全部類別</option>
+                        <option value="__watchlist__">核心自選清單</option>
+                        <option value="上市">上市類股</option>
+                        <option value="上櫃">上櫃類股</option>
+                        <option value="興櫃">興櫃類股</option>
+                        <option value="概念股">概念股</option>
+                        <option value="集團股">集團股</option>
+                        <option value="電子產業">電子產業</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>選擇類別</span>
+                      <select id="order-category"></select>
+                    </label>
                   </div>
+
+                  <label class="field">
+                    <span>股票代碼</span>
+                    <select id="order-symbol" required></select>
+                  </label>
+
+                  <div class="form-row">
+                    <div class="field">
+                      <span>買賣方向</span>
+                      <input id="order-side" type="hidden" value="BUY" />
+                      <div class="segmented" role="group" aria-label="買賣方向">
+                        <button id="side-buy-btn" class="seg-btn active-buy" type="button">買進 (BUY)</button>
+                        <button id="side-sell-btn" class="seg-btn" type="button">賣出 (SELL)</button>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <span class="field-label-inline">交易單位 <button class="help-tip-btn" type="button" data-glossary="tw_trade_costs" aria-label="了解整張、零股與台股費稅">?</button></span>
+                      <input id="order-lot-mode" type="hidden" value="odd" />
+                      <div class="segmented" role="group" aria-label="交易單位">
+                        <button id="lot-mode-lot" class="seg-btn" type="button">整張 (1000股)</button>
+                        <button id="lot-mode-odd" class="seg-btn active-mode" type="button">零股 (1~999)</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="form-row">
+                    <label class="field">
+                      <span id="order-qty-label">委託股數 (零股 1~999)</span>
+                      <input id="order-qty" class="mono" type="number" min="1" max="999" step="1" value="100" required />
+                      <span id="order-qty-hint" class="field-hint mono">實際股數：100 股</span>
+                    </label>
+                    <label class="field">
+                      <span class="field-label-inline">最新市價 (元) <span class="market-badge">市價防作弊立即成交</span></span>
+                      <input id="order-price" class="mono input-readonly" type="number" min="0.1" step="0.01" readonly required />
+                      <span class="field-hint">成交時一律以伺服器最新報價撮合</span>
+                    </label>
+                  </div>
+
+                  <div class="form-row">
+                    <label class="field">
+                      <span class="field-label-inline">自動停損價 (選填) <button class="help-tip-btn" type="button" data-glossary="stop_loss_profit" aria-label="了解停損與停利價">?</button></span>
+                      <input id="order-sl" class="mono" type="number" min="0.1" step="0.01" placeholder="建議買價 -5%" />
+                    </label>
+                    <label class="field">
+                      <span>自動停利價 (選填)</span>
+                      <input id="order-tp" class="mono" type="number" min="0.1" step="0.01" placeholder="例如買價 +10%" />
+                    </label>
+                  </div>
+
+                  <div id="order-risk-preview" class="risk-preview" aria-live="polite"></div>
+
+                  <button class="btn btn-primary" type="submit">檢查風控並預覽下單</button>
+                </form>
+                <p id="order-feedback" class="feedback-msg"></p>
+              </section>
+
+              <section class="panel">
+                <div class="panel-head">
+                  <h2>目前模擬持倉</h2>
+                  <button id="btn-check-triggers" class="btn btn-ghost" type="button">掃描停損 / 停利</button>
                 </div>
-
-                <div class="form-row">
-                  <label class="field">
-                    <span>委託股數</span>
-                    <input id="order-qty" class="mono" type="number" min="1" step="1" value="100" required />
-                  </label>
-                  <label class="field">
-                    <span>委託價格 (元)</span>
-                    <input id="order-price" class="mono" type="number" min="0.1" step="0.01" required />
-                  </label>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>標的</th>
+                        <th class="num">股數</th>
+                        <th class="num">含費均價 / 現價</th>
+                        <th class="num">淨未實現損益</th>
+                        <th class="num">停損 / 停利</th>
+                      </tr>
+                    </thead>
+                    <tbody id="positions-body"></tbody>
+                  </table>
                 </div>
+              </section>
+            </div>
 
-                <div class="form-row">
-                  <label class="field">
-                    <span class="field-label-inline">自動停損價 (選填) <button class="help-tip-btn" type="button" data-glossary="stop_loss_profit" aria-label="了解停損與停利價">?</button></span>
-                    <input id="order-sl" class="mono" type="number" min="0.1" step="0.01" placeholder="建議買價 -5%" />
-                  </label>
-                  <label class="field">
-                    <span>自動停利價 (選填)</span>
-                    <input id="order-tp" class="mono" type="number" min="0.1" step="0.01" placeholder="例如買價 +10%" />
-                  </label>
-                </div>
-
-                <div id="order-risk-preview" class="risk-preview" aria-live="polite"></div>
-
-                <button class="btn btn-primary" type="submit">檢查風控並預覽下單</button>
-              </form>
-              <p id="order-feedback" class="feedback-msg"></p>
-            </section>
-
-            <section class="panel">
+            <section class="panel" style="margin-top: 16px;">
               <div class="panel-head">
-                <h2>目前模擬持倉</h2>
-                <button id="btn-check-triggers" class="btn btn-ghost" type="button">掃描停損 / 停利</button>
+                <div>
+                  <h2>委託與風控紀錄 (Blotter)</h2>
+                  <p class="muted-text">每筆成交皆記錄手續費、證交稅與已實現淨損益，並可事後補充復盤心得與心態標籤。</p>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
+                      <th>時間</th>
                       <th>標的</th>
-                      <th class="num">股數</th>
-                      <th class="num">均價 / 現價</th>
-                      <th class="num">未實現損益</th>
-                      <th class="num">停損 / 停利</th>
+                      <th>動作</th>
+                      <th class="num">數量 × 市價</th>
+                      <th class="num">手續費 / 稅</th>
+                      <th class="num">已實現淨損益</th>
+                      <th>狀態 / 心態與筆記</th>
+                      <th>復盤</th>
                     </tr>
                   </thead>
-                  <tbody id="positions-body"></tbody>
+                  <tbody id="orders-body"></tbody>
                 </table>
               </div>
             </section>
           </div>
 
-          <section class="panel" style="margin-top: 16px;">
-            <h2>委託與風控紀錄 (Blotter)</h2>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>時間 (UTC)</th>
-                    <th>標的</th>
-                    <th>動作</th>
-                    <th class="num">數量 × 價格</th>
-                    <th class="num">估算最大虧損</th>
-                    <th>狀態 / 說明</th>
-                  </tr>
-                </thead>
-                <tbody id="orders-body"></tbody>
-              </table>
+          <!-- 子頁籤 2：績效曲線與帳戶設定 -->
+          <div id="subtab-perf" class="subtab-panel">
+            <section class="panel" style="margin-bottom: 16px;">
+              <div class="panel-head panel-head-wrap">
+                <div>
+                  <span class="eyebrow">PERFORMANCE BENCHMARK · 績效對照</span>
+                  <h2>我的含息總報酬 % vs 0050.TW 同期報酬 %</h2>
+                </div>
+                <button id="btn-refresh-perf" class="btn btn-ghost btn-sm" type="button">更新績效快照</button>
+              </div>
+              <div id="perf-kpi-row" class="perf-kpi-row"></div>
+              <div id="perf-chart-wrap" class="perf-chart-wrap">
+                <p class="muted-text">載入績效曲線中...</p>
+              </div>
+            </section>
+
+            <div class="trade-split">
+              <section class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>目前帳戶手續費規則設定</h2>
+                    <p class="muted-text">調整券商電子下單折數與最低手續費（下次下單立即套用）。</p>
+                  </div>
+                </div>
+                <form id="account-settings-form" class="form-stack">
+                  <label class="field">
+                    <span>帳戶名稱</span>
+                    <input id="acct-set-name" type="text" maxlength="40" required />
+                  </label>
+                  <div class="form-row">
+                    <label class="field">
+                      <span class="field-label-inline">手續費折扣 <span id="acct-discount-zh" class="muted-text">（2.8 折）</span></span>
+                      <input id="acct-set-discount" class="mono" type="number" min="0.05" max="1" step="0.01" value="0.28" required />
+                    </label>
+                    <label class="field">
+                      <span>整張低消 (元)</span>
+                      <input id="acct-set-min-lot" class="mono" type="number" min="0" max="100" step="1" value="20" required />
+                    </label>
+                  </div>
+                  <div class="form-row">
+                    <label class="field">
+                      <span>零股低消 (元)</span>
+                      <input id="acct-set-min-odd" class="mono" type="number" min="0" max="100" step="1" value="1" required />
+                    </label>
+                    <div class="field" style="justify-content: flex-end;">
+                      <span class="muted-text">台股公定費率 0.1425%；賣出證交稅個股 0.3% / ETF 0.1%。</span>
+                    </div>
+                  </div>
+                  <button class="btn btn-primary" type="submit">儲存帳戶設定</button>
+                </form>
+                <p id="acct-settings-feedback" class="feedback-msg"></p>
+              </section>
+
+              <section class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>重設目前模擬帳戶本金</h2>
+                    <p class="muted-text">清空目前帳戶的模擬持倉、下單紀錄、股利與績效快照，從頭開始練習。</p>
+                  </div>
+                </div>
+                <div class="form-stack">
+                  <div class="field">
+                    <span>快速選擇重設初始本金</span>
+                    <div class="preset-row">
+                      <button class="btn btn-ghost btn-sm" type="button" data-reset-preset="100000">10 萬</button>
+                      <button class="btn btn-ghost btn-sm" type="button" data-reset-preset="300000">30 萬</button>
+                      <button class="btn btn-ghost btn-sm" type="button" data-reset-preset="1000000">100 萬</button>
+                    </div>
+                  </div>
+                  <label class="field">
+                    <span>自訂重設本金 (元)</span>
+                    <input id="acct-reset-capital" class="mono" type="number" min="10000" step="10000" value="1000000" />
+                  </label>
+                  <button id="btn-open-reset-modal" class="btn btn-danger-ghost" type="button">重設目前帳戶並清空紀錄</button>
+                </div>
+                <p id="acct-reset-feedback" class="feedback-msg"></p>
+              </section>
             </div>
-          </section>
+          </div>
+
+          <!-- 子頁籤 3：復盤與股利 -->
+          <div id="subtab-review" class="subtab-panel">
+            <section class="panel" style="margin-bottom: 16px;">
+              <div class="panel-head">
+                <div>
+                  <span class="eyebrow">MINDSET JOURNAL · 交易心態復盤</span>
+                  <h2>心態勝率排行榜</h2>
+                </div>
+              </div>
+              <div id="mindset-insight" class="rationale-box" style="margin-bottom: 12px;">尚無平倉紀錄，完成模擬賣出後系統將自動統計各心態標籤的勝率與損益。</div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>心態標籤</th>
+                      <th class="num">平倉次數</th>
+                      <th class="num">勝率 %</th>
+                      <th class="num">累計淨損益</th>
+                      <th class="num">平均單筆損益</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mindset-stats-body"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head panel-head-wrap">
+                <div>
+                  <span class="eyebrow">CORPORATE ACTIONS · 除權息與配息</span>
+                  <h2>現金股利入帳明細與除權提醒</h2>
+                </div>
+                <button id="btn-sync-dividends" class="btn btn-primary btn-sm" type="button">同步除權息與股利</button>
+              </div>
+              <p id="dividend-sync-feedback" class="feedback-msg" style="margin: 0 0 10px;"></p>
+              <div id="split-notices-box" class="split-notice-box hidden"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>除息日</th>
+                      <th>標的</th>
+                      <th class="num">參與股數</th>
+                      <th class="num">每股現金股利</th>
+                      <th class="num">入帳總額 (元)</th>
+                      <th>入帳時間</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dividends-body"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         </section>
 
         <!-- 分頁 4：情境與回測 -->
@@ -493,20 +669,105 @@
 
   <!-- 防呆二次確認視窗 -->
   <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <div class="modal-card">
+    <div class="modal-card modal-card-wide">
       <div class="modal-head">
         <h3 id="modal-title">下單防呆二次確認</h3>
         <span class="eyebrow">RISK GUARD</span>
       </div>
       <p id="modal-summary" class="modal-summary"></p>
       <div class="loss-highlight">
-        <span>本次估算最大可能虧損</span>
+        <span>本次估算最大可能虧損（價差）</span>
         <strong id="modal-max-loss" class="mono">--</strong>
       </div>
+      <div id="modal-cost-breakdown" class="modal-cost-box"></div>
       <ul id="modal-reasons" class="modal-reasons"></ul>
+      <div class="modal-journal-section">
+        <span class="modal-section-label">這次下單的心態（選填，可多選，用來復盤避開追高殺低）</span>
+        <div id="modal-mindset-chips" class="chip-grid" role="group" aria-label="下單心態標籤"></div>
+        <label class="field" style="margin-top: 8px;">
+          <span>簡短進場 / 出場心得（選填）</span>
+          <input id="modal-journal-note" type="text" maxlength="160" placeholder="例如：站上月線且拉回防守價附近，設定 -5% 停損" />
+        </label>
+      </div>
       <div class="modal-actions">
         <button id="modal-cancel" class="btn btn-ghost" type="button">再想一下（取消）</button>
         <button id="modal-confirm" class="btn btn-primary" type="button">我已了解風險，確認送出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新建模擬帳戶視窗 -->
+  <div id="account-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="account-modal-title">建立新的模擬帳戶</h3>
+        <span class="eyebrow">NEW ACCOUNT</span>
+      </div>
+      <p class="modal-summary muted-text">可以用不同初始本金分開練習存股、波段或小資零股策略。</p>
+      <form id="new-account-form" class="form-stack">
+        <label class="field">
+          <span>帳戶名稱</span>
+          <input id="new-account-name" type="text" maxlength="40" placeholder="例如：30萬小資零股練習" required />
+        </label>
+        <div class="field">
+          <span>快速選擇初始本金</span>
+          <div class="preset-row">
+            <button class="btn btn-ghost btn-sm" type="button" data-capital-preset="100000">10 萬</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-capital-preset="300000">30 萬</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-capital-preset="1000000">100 萬</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>初始模擬本金 (元)</span>
+          <input id="new-account-capital" class="mono" type="number" min="10000" step="10000" value="300000" required />
+        </label>
+        <p class="muted-text">預設套用台股券商 2.8 折手續費（整張低消 20 元 / 零股低消 1 元），建立後可於帳戶設定調整。</p>
+        <p id="new-account-feedback" class="feedback-msg" style="margin: 0;"></p>
+        <div class="modal-actions">
+          <button id="account-modal-cancel" class="btn btn-ghost" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">建立並切換帳戶</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 事後編輯復盤筆記視窗 -->
+  <div id="journal-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="journal-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h3 id="journal-modal-title">編輯委託復盤心態與筆記</h3>
+        <span class="eyebrow">TRADE JOURNAL</span>
+      </div>
+      <p id="journal-modal-meta" class="modal-summary muted-text"></p>
+      <form id="journal-edit-form" class="form-stack">
+        <div class="field">
+          <span>交易心態標籤（可多選）</span>
+          <div id="journal-mindset-chips" class="chip-grid" role="group" aria-label="復盤心態標籤"></div>
+        </div>
+        <label class="field">
+          <span>復盤筆記</span>
+          <input id="journal-edit-note" type="text" maxlength="200" placeholder="記錄當下判斷依據、情緒或事後檢討" />
+        </label>
+        <p id="journal-edit-feedback" class="feedback-msg" style="margin: 0;"></p>
+        <div class="modal-actions">
+          <button id="journal-modal-cancel" class="btn btn-ghost" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">儲存復盤筆記</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 重設帳戶二次確認視窗 -->
+  <div id="reset-account-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="reset-modal-title">確認重設目前模擬帳戶？</h3>
+        <span class="eyebrow">RESET ACCOUNT</span>
+      </div>
+      <p id="reset-modal-summary" class="modal-summary"></p>
+      <div class="modal-actions">
+        <button id="reset-modal-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="reset-modal-confirm" class="btn btn-primary" type="button">確認清空並重設本金</button>
       </div>
     </div>
   </div>
