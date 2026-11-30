@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError, URLError
 
 from app.adapters.gemini import (
@@ -141,6 +143,24 @@ class GeminiClientSecurityTest(unittest.TestCase):
             client_net.generate_text("sys", "hi")
         self.assertNotIn(secret, str(ctx_net.exception))
         self.assertEqual(redact_api_key(f"oops {secret}", secret), "oops [REDACTED]")
+
+    def test_dotenv_fallback_loading_and_env_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text(
+                '# comment\nGEMINI_API_KEY="AIzaSyFromDotenv_123456"\nGEMINI_MODEL=gemini-4-neon\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                c1 = GeminiClient(dotenv_path=dotenv)
+                self.assertTrue(c1.is_configured())
+                self.assertEqual(c1.model, "gemini-4-neon")
+                self.assertEqual(c1._api_key, "AIzaSyFromDotenv_123456")
+
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFromOsEnv_999999"}, clear=True):
+                c2 = GeminiClient(dotenv_path=dotenv)
+                self.assertEqual(c2._api_key, "AIzaSyFromOsEnv_999999")
+                self.assertEqual(c2.model, "gemini-4-neon")
 
 
 class GeminiHttpEndpointsTest(unittest.TestCase):

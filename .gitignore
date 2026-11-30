@@ -1,0 +1,18 @@
+# 金鑰與機密設定（切勿提交至 Git）
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.json
+
+# 本機執行期資料庫與快取
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Python 快取與虛擬環境
+__pycache__/
+*.py[cod]
+.venv/
+venv/

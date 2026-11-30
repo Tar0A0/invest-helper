@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
@@ -14,8 +15,30 @@ DEFAULT_GEMINI_MODEL = "gemini-4-neon"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_ENV_VAR = "GEMINI_API_KEY"
 GEMINI_MODEL_ENV_VAR = "GEMINI_MODEL"
+DEFAULT_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 _MODEL_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _GOOGLE_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
+
+
+def _load_dotenv_file(dotenv_path: Path = DEFAULT_DOTENV_PATH) -> dict[str, str]:
+    """從專案根目錄 .env 讀取鍵值對（純標準庫解析，僅在環境變數未設時作備援）。"""
+    if not dotenv_path.is_file():
+        return {}
+    parsed: dict[str, str] = {}
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key:
+            parsed[key] = val
+    return parsed
 
 
 class GeminiNotConfiguredError(RuntimeError):
@@ -57,8 +80,18 @@ class GeminiClient:
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         timeout_sec: float = 25.0,
+        dotenv_path: str | Path | None = None,
     ) -> None:
-        source_env = env if env is not None else os.environ
+        if env is not None:
+            source_env: Mapping[str, str] = env
+        else:
+            dotenv_vals = _load_dotenv_file(Path(dotenv_path) if dotenv_path is not None else DEFAULT_DOTENV_PATH)
+            merged = dict(dotenv_vals)
+            # 系統環境變數優先於 .env（若系統環境變數為空字串不覆寫有效 .env 值）
+            for k, v in os.environ.items():
+                if v:
+                    merged[k] = v
+            source_env = merged
         self._api_key = str(source_env.get(GEMINI_ENV_VAR, "") or "").strip()
         raw_model = str(source_env.get(GEMINI_MODEL_ENV_VAR, "") or "").strip()
         self.model = validate_gemini_model(raw_model) if raw_model else DEFAULT_GEMINI_MODEL
