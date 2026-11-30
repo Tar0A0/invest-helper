@@ -25,7 +25,7 @@ def _load_dotenv_file(dotenv_path: Path = DEFAULT_DOTENV_PATH) -> dict[str, str]
     if not dotenv_path.is_file():
         return {}
     parsed: dict[str, str] = {}
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
