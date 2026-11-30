@@ -185,10 +185,15 @@
                 <span class="eyebrow">DAILY BRIEF · 盤後白話重點</span>
                 <h2 id="report-headline">載入中...</h2>
               </div>
-              <span id="report-date" class="mono muted-text">--</span>
+              <div class="brief-head-meta">
+                <span id="report-date" class="mono muted-text">--</span>
+                <span id="ai-status-pill" class="mono-pill ai-status-pill">AI 檢查中...</span>
+                <button id="btn-ai-daily-brief" class="btn btn-ghost btn-sm" type="button">AI 深度解讀</button>
+              </div>
             </div>
             <p id="report-summary" class="brief-body"></p>
             <div id="report-counts" class="brief-counts"></div>
+            <div id="ai-daily-brief-box" class="ai-box hidden" aria-live="polite"></div>
           </article>
 
           <div class="overview-split">

@@ -9,6 +9,7 @@ import math
 import re
 import sys
 import threading
+import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -17,9 +18,17 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from app.adapters.gemini import GeminiAPIError, GeminiClient, GeminiNotConfiguredError
 from app.adapters.mock import DEFAULT_WATCHLIST, MockMarketAdapter
 from app.adapters.yahoo import YahooFinanceAdapter
 from app.adapters.yahoo_class import TAIPEI_TZ, CategoryDef, YahooClassScraper
+from app.core.ai_prompts import (
+    DISCLAIMER_TEXT,
+    build_daily_brief_prompt,
+    build_stock_analysis_prompt,
+    build_stock_qa_prompt,
+    parse_structured_json_response,
+)
 from app.core.broker import (
     check_stop_triggers,
     create_account,
@@ -88,15 +97,20 @@ class AppService:
         default_source: str = "yahoo",
         yahoo_adapter: YahooFinanceAdapter | None = None,
         class_scraper: YahooClassScraper | None = None,
+        gemini_client: GeminiClient | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.mock_adapter = MockMarketAdapter(seed=adapter_seed)
         self.yahoo_adapter = yahoo_adapter or YahooFinanceAdapter()
         self.class_scraper = class_scraper or YahooClassScraper()
+        self.gemini_client = gemini_client or GeminiClient()
         self.scheduler = TaskScheduler(self.db_path)
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._live_lock = threading.Lock()
+        self._ai_cache_lock = threading.Lock()
+        self._ai_cache: dict[tuple[str, str, str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._ai_cache_ttl_sec = 300.0
         self._live_wake = threading.Event()
         self._live_stop = threading.Event()
         self._live_thread: threading.Thread | None = None
@@ -952,6 +966,216 @@ class AppService:
             },
             "schedule_count": schedule_count,
             "registered_jobs": len(self.scheduler._jobs),
+            "ai": self.gemini_client.get_status(),
+        }
+
+    def get_ai_status(self) -> dict[str, Any]:
+        """回傳 Gemini AI 啟用狀態與模型名稱（僅由環境變數控制，絕不洩漏金鑰）。"""
+        return self.gemini_client.get_status()
+
+    def _ai_cache_get(self, key: tuple[str, str, str, str, str]) -> dict[str, Any] | None:
+        now_mono = time.monotonic()
+        with self._ai_cache_lock:
+            entry = self._ai_cache.get(key)
+            if entry is None:
+                return None
+            saved_at, payload = entry
+            if now_mono - saved_at >= self._ai_cache_ttl_sec:
+                self._ai_cache.pop(key, None)
+                return None
+            return dict(payload)
+
+    def _ai_cache_set(self, key: tuple[str, str, str, str, str], payload: dict[str, Any]) -> None:
+        now_mono = time.monotonic()
+        with self._ai_cache_lock:
+            if len(self._ai_cache) >= 128:
+                expired = [k for k, (ts, _) in self._ai_cache.items() if now_mono - ts >= self._ai_cache_ttl_sec]
+                for k in expired:
+                    self._ai_cache.pop(k, None)
+            self._ai_cache[key] = (now_mono, dict(payload))
+
+    def _load_stock_context_for_ai(self, symbol: str) -> tuple[dict[str, Any], str, str, str | None]:
+        with self._lock:
+            conn = get_connection(self.db_path)
+            try:
+                source = self.active_source
+                rows = conn.execute(
+                    """
+                    SELECT quote_time, open, high, low, close, volume
+                    FROM market_quotes
+                    WHERE symbol = ? AND source = ?
+                    ORDER BY quote_time ASC;
+                    """,
+                    (symbol, source),
+                ).fetchall()
+                if not rows:
+                    raise KeyError(f"找不到標的報價：{symbol}")
+                watchlist = self._get_watchlist(conn)
+                name = watchlist.get(symbol)
+                if not name:
+                    cat_row = conn.execute(
+                        "SELECT symbol_name FROM yahoo_category_quotes WHERE symbol = ? LIMIT 1;",
+                        (symbol,),
+                    ).fetchone()
+                    name = str(cat_row["symbol_name"]) if cat_row else SYMBOL_NAMES.get(symbol, symbol)
+                stock = dict(analyze_quotes(symbol, name, rows))
+                latest_qt = str(rows[-1]["quote_time"])
+                return stock, source, SOURCE_LABELS.get(source, source), latest_qt
+            finally:
+                conn.close()
+
+    def ai_stock_analysis(self, symbol: str, *, force_refresh: bool = False) -> dict[str, Any]:
+        """以已驗證量化數據為依據，呼叫 Gemini 產出個股白話深度診斷與走向推演（外部 HTTP 不鎖 DB）。"""
+        clean_sym = (symbol or "").strip().upper()
+        if not clean_sym:
+            raise ValueError("請指定股票代碼")
+        if not self.gemini_client.is_configured():
+            raise GeminiNotConfiguredError("尚未設定 GEMINI_API_KEY 環境變數，請於終端設定後重啟伺服器")
+
+        stock, source, source_label, latest_qt = self._load_stock_context_for_ai(clean_sym)
+        cache_key = ("stock_analysis", clean_sym, source, str(latest_qt or ""), self.gemini_client.model)
+        if not force_refresh:
+            cached = self._ai_cache_get(cache_key)
+            if cached is not None:
+                cached["cached"] = True
+                return cached
+
+        sys_inst, user_prompt = build_stock_analysis_prompt(
+            stock, source_label=source_label, latest_quote_time=latest_qt
+        )
+        raw_text = self.gemini_client.generate_text(
+            sys_inst,
+            user_prompt,
+            expect_json=True,
+            temperature=0.35,
+            max_output_tokens=1024,
+        )
+        parsed = parse_structured_json_response(
+            raw_text,
+            ("summary", "trend_outlook", "key_levels", "action_plan", "risk_warning"),
+        )
+        raw_levels = parsed.get("key_levels")
+        if isinstance(raw_levels, dict):
+            key_levels = {
+                "bullish_watch": str(raw_levels.get("bullish_watch") or ""),
+                "bearish_watch": str(raw_levels.get("bearish_watch") or ""),
+            }
+        else:
+            key_levels = {
+                "bullish_watch": str(raw_levels or ""),
+                "bearish_watch": "",
+            }
+        analysis_obj = {
+            "summary": str(parsed.get("summary") or ""),
+            "trend_outlook": str(parsed.get("trend_outlook") or ""),
+            "key_levels": key_levels,
+            "action_plan": str(parsed.get("action_plan") or ""),
+            "risk_warning": str(parsed.get("risk_warning") or ""),
+        }
+        result = {
+            "symbol": stock["symbol"],
+            "name": stock["name"],
+            "model": self.gemini_client.model,
+            "cached": False,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "analysis": analysis_obj,
+            "disclaimer": DISCLAIMER_TEXT,
+        }
+        self._ai_cache_set(cache_key, result)
+        return result
+
+    def ai_daily_brief(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """整合目前自選股強弱勢與健康度，呼叫 Gemini 產出盤後白話深度總結（外部 HTTP 不鎖 DB）。"""
+        if not self.gemini_client.is_configured():
+            raise GeminiNotConfiguredError("尚未設定 GEMINI_API_KEY 環境變數，請於終端設定後重啟伺服器")
+
+        overview = self.get_overview()
+        stocks = overview.get("stocks") or []
+        if not stocks:
+            raise ValueError("目前自選清單尚無可分析之報價資料")
+        source = str(overview.get("active_source") or self.active_source)
+        source_label = str(overview.get("source_label") or SOURCE_LABELS.get(source, source))
+        latest_qt = overview.get("latest_quote_time")
+        daily_report = overview.get("daily_report") or {}
+
+        symbols_sig = ",".join(str(s.get("symbol", "")) for s in stocks)
+        cache_key = ("daily_brief", symbols_sig, source, str(latest_qt or ""), self.gemini_client.model)
+        if not force_refresh:
+            cached = self._ai_cache_get(cache_key)
+            if cached is not None:
+                cached["cached"] = True
+                return cached
+
+        sys_inst, user_prompt = build_daily_brief_prompt(
+            stocks, daily_report, source_label=source_label, latest_quote_time=latest_qt
+        )
+        raw_text = self.gemini_client.generate_text(
+            sys_inst,
+            user_prompt,
+            expect_json=True,
+            temperature=0.35,
+            max_output_tokens=1024,
+        )
+        parsed = parse_structured_json_response(
+            raw_text,
+            ("headline", "market_mood", "focus_points", "caution"),
+        )
+        raw_fp = parsed.get("focus_points")
+        if isinstance(raw_fp, list):
+            focus_points = [str(item) for item in raw_fp if str(item).strip()]
+        elif isinstance(raw_fp, str) and raw_fp.strip():
+            focus_points = [raw_fp.strip()]
+        else:
+            focus_points = []
+
+        brief_obj = {
+            "headline": str(parsed.get("headline") or ""),
+            "market_mood": str(parsed.get("market_mood") or ""),
+            "focus_points": focus_points,
+            "caution": str(parsed.get("caution") or ""),
+        }
+        result = {
+            "model": self.gemini_client.model,
+            "cached": False,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "brief": brief_obj,
+            "disclaimer": DISCLAIMER_TEXT,
+        }
+        self._ai_cache_set(cache_key, result)
+        return result
+
+    def ai_stock_qa(self, symbol: str, question: str) -> dict[str, Any]:
+        """以選中個股真實量化數據為上下文，由 Gemini 回答新手提問（外部 HTTP 不鎖 DB）。"""
+        clean_sym = (symbol or "").strip().upper()
+        if not clean_sym:
+            raise ValueError("請指定股票代碼")
+        clean_q = (question or "").strip()
+        if not clean_q:
+            raise ValueError("請輸入想詢問的問題")
+        if len(clean_q) > 400:
+            raise ValueError("問題長度不可超過 400 字")
+        if not self.gemini_client.is_configured():
+            raise GeminiNotConfiguredError("尚未設定 GEMINI_API_KEY 環境變數，請於終端設定後重啟伺服器")
+
+        stock, _, source_label, latest_qt = self._load_stock_context_for_ai(clean_sym)
+        sys_inst, user_prompt = build_stock_qa_prompt(
+            stock, clean_q, source_label=source_label, latest_quote_time=latest_qt
+        )
+        answer = self.gemini_client.generate_text(
+            sys_inst,
+            user_prompt,
+            expect_json=False,
+            temperature=0.35,
+            max_output_tokens=1024,
+        )
+        return {
+            "symbol": stock["symbol"],
+            "name": stock["name"],
+            "question": clean_q,
+            "model": self.gemini_client.model,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "answer": answer,
+            "disclaimer": DISCLAIMER_TEXT,
         }
 
     def get_overview(self, *, account_id: int = 1) -> dict[str, Any]:
@@ -1302,6 +1526,7 @@ def create_server(
     default_source: str = "yahoo",
     yahoo_adapter: YahooFinanceAdapter | None = None,
     class_scraper: YahooClassScraper | None = None,
+    gemini_client: GeminiClient | None = None,
     start_scheduler: bool = False,
     start_live: bool = False,
 ) -> ThreadingHTTPServer:
@@ -1313,6 +1538,7 @@ def create_server(
         default_source=default_source,
         yahoo_adapter=yahoo_adapter,
         class_scraper=class_scraper,
+        gemini_client=gemini_client,
     )
     if start_scheduler:
         service.scheduler.start_builtin_loop()
@@ -1393,6 +1619,9 @@ def create_server(
                 health = service.get_health()
                 status = HTTPStatus.OK if health.get("status") == "ok" else HTTPStatus.SERVICE_UNAVAILABLE
                 self._send_json(status, health)
+                return
+            if path == "/api/ai/status":
+                self._send_json(HTTPStatus.OK, service.get_ai_status())
                 return
             if path == "/api/stocks/search":
                 q = (query.get("q") or [""])[0].strip()
@@ -1526,6 +1755,55 @@ def create_server(
 
         def _handle_post(self) -> None:
             path = urlparse(self.path).path
+
+            if path == "/api/ai/stock-analysis":
+                try:
+                    body = self._read_json()
+                    res = service.ai_stock_analysis(
+                        str(body.get("symbol", "")),
+                        force_refresh=bool(body.get("force_refresh", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except GeminiNotConfiguredError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc), "configured": False})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except GeminiAPIError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/daily-brief":
+                try:
+                    body = self._read_json(allow_empty=True)
+                    res = service.ai_daily_brief(force_refresh=bool(body.get("force_refresh", False)))
+                    self._send_json(HTTPStatus.OK, res)
+                except GeminiNotConfiguredError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc), "configured": False})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except GeminiAPIError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
+            if path == "/api/ai/stock-qa":
+                try:
+                    body = self._read_json()
+                    res = service.ai_stock_qa(
+                        str(body.get("symbol", "")),
+                        str(body.get("question", "")),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except GeminiNotConfiguredError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc), "configured": False})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except GeminiAPIError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
 
             if path == "/api/accounts":
                 try:

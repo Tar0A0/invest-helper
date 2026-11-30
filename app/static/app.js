@@ -26,7 +26,26 @@ const state = {
   lastZeroPollAt: 0,
   initialOverviewLoadedAt: 0,
   searchTimer: null,
+  activeSource: "yahoo",
+  aiStatus: { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: false },
+  aiDailyBrief: null,
+  aiDailyLoading: false,
+  aiDailyError: null,
+  aiDailyExpanded: false,
+  aiStockCache: {},
+  aiStockLoading: {},
+  aiStockError: {},
+  aiQaHistory: {},
+  aiQaLoading: {},
+  aiQaError: {},
+  aiQaDraft: {},
 };
+
+const AI_QUICK_QUESTIONS = [
+  "現在適合買嗎？",
+  "跌破哪裡要停損？",
+  "這檔現在會不會太貴？",
+];
 
 const fmtMoney = (n) => Number(n).toLocaleString("zh-TW", { maximumFractionDigits: 2 });
 const isFiniteNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
@@ -409,12 +428,498 @@ function buildSparkline(values, isUp) {
   return svg;
 }
 
+function buildAiSetupCard(contextLabel = "") {
+  const envVar = state.aiStatus?.env_var || "GEMINI_API_KEY";
+  return el("div", { class: "ai-setup-card" }, [
+    el("strong", { text: `尚未偵測到伺服器環境變數 ${envVar}` }),
+    el("p", {
+      class: "muted-text",
+      text: `${contextLabel ? `${contextLabel}：` : ""}為確保金鑰安全，本網站不提供網頁輸入 API Key，請先於終端設定環境變數後重啟伺服器：`,
+    }),
+    el("code", {
+      class: "ai-code-cmd",
+      text: `$env:${envVar}="你的金鑰"; python -m app.web`,
+    }),
+    el("span", { class: "muted-text", text: "未設定時，系統既有白話量化分析與模擬交易功能皆可正常運作。" }),
+  ]);
+}
+
+function updateAiStatusBadge() {
+  const pill = document.getElementById("ai-status-pill");
+  const btn = document.getElementById("btn-ai-daily-brief");
+  if (pill) {
+    if (!state.aiStatus.loaded) {
+      pill.textContent = "AI 檢查中...";
+      pill.classList.remove("is-ready");
+    } else if (state.aiStatus.configured) {
+      pill.textContent = `Gemini · ${state.aiStatus.model || "已啟用"}`;
+      pill.title = "已透過伺服器環境變數 GEMINI_API_KEY 安全啟用";
+      pill.classList.add("is-ready");
+    } else {
+      pill.textContent = "Gemini 未啟用";
+      pill.title = "尚未設定伺服器環境變數 GEMINI_API_KEY";
+      pill.classList.remove("is-ready");
+    }
+  }
+  if (btn) {
+    btn.disabled = Boolean(state.aiDailyLoading);
+    if (state.aiDailyLoading) btn.textContent = "AI 解讀中...";
+    else if (state.aiDailyBrief && state.aiDailyExpanded) btn.textContent = "收合 AI 解讀";
+    else btn.textContent = "AI 深度解讀";
+  }
+}
+
+function renderAiDailyBrief() {
+  updateAiStatusBadge();
+  const box = document.getElementById("ai-daily-brief-box");
+  if (!box) return;
+  if (!state.aiDailyExpanded && !state.aiDailyLoading && !state.aiDailyError) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+
+  box.classList.remove("hidden");
+
+  if (!state.aiStatus.configured && !state.aiDailyLoading) {
+    box.replaceChildren(
+      el("div", { class: "ai-box-head" }, [
+        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · 環境變數啟用指引" }),
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "關閉",
+          onclick: () => {
+            state.aiDailyExpanded = false;
+            renderAiDailyBrief();
+          },
+        }),
+      ]),
+      buildAiSetupCard("啟用 AI 盤後深度解讀"),
+    );
+    return;
+  }
+
+  if (state.aiDailyLoading) {
+    box.replaceChildren(
+      el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT" }),
+      el("p", { class: "muted-text", text: "正在整合目前自選股量化指標與盤面健康度，請稍候..." }),
+    );
+    return;
+  }
+
+  if (state.aiDailyError) {
+    box.replaceChildren(
+      el("div", { class: "ai-box-head" }, [
+        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT" }),
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "重試",
+          onclick: () => requestAiDailyBrief(true),
+        }),
+      ]),
+      el("p", { class: "risk-note risk-note-warn", text: state.aiDailyError }),
+    );
+    return;
+  }
+
+  const d = state.aiDailyBrief;
+  if (!d || !d.brief) {
+    box.classList.add("hidden");
+    return;
+  }
+  const b = d.brief;
+  const focusPoints = Array.isArray(b.focus_points) ? b.focus_points.filter((p) => String(p || "").trim()) : [];
+  const metaParts = [
+    d.model || state.aiStatus.model || "Gemini",
+    d.generated_at ? `產出 ${formatTaipeiTime(d.generated_at)}` : "",
+    d.cached ? "快取命中" : "即時產出",
+  ].filter(Boolean);
+
+  box.replaceChildren(
+    el("div", { class: "ai-box-head" }, [
+      el("div", {}, [
+        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · AI 深度盤勢解讀" }),
+        el("span", { class: "ai-meta-line", text: metaParts.join(" · ") }),
+      ]),
+      el("div", { class: "btn-group" }, [
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "重新產生",
+          onclick: () => requestAiDailyBrief(true),
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "收合",
+          onclick: () => {
+            state.aiDailyExpanded = false;
+            renderAiDailyBrief();
+          },
+        }),
+      ]),
+    ]),
+    b.headline ? el("h3", { class: "ai-box-title", text: b.headline }) : null,
+    b.market_mood ? el("p", { class: "ai-box-body", text: b.market_mood }) : null,
+    focusPoints.length
+      ? el(
+          "ul",
+          { class: "ai-focus-list" },
+          focusPoints.map((pt) => el("li", { text: String(pt) })),
+        )
+      : null,
+    b.caution ? el("p", { class: "ai-caution", text: `留意風險：${b.caution}` }) : null,
+    d.disclaimer ? el("p", { class: "ai-disclaimer", text: d.disclaimer }) : null,
+  );
+}
+
+async function loadAiStatus() {
+  try {
+    const res = await api("/api/ai/status");
+    if (res.ok && res.data) {
+      state.aiStatus = {
+        configured: Boolean(res.data.configured),
+        model: res.data.model || "",
+        env_var: res.data.env_var || "GEMINI_API_KEY",
+        loaded: true,
+      };
+    } else {
+      state.aiStatus = { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: true };
+    }
+  } catch {
+    state.aiStatus = { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: true };
+  }
+  updateAiStatusBadge();
+  const curStock = state.stocks.find((s) => s.symbol === state.selectedSymbol);
+  if (curStock) renderInspectorAiSlot(curStock);
+}
+
+async function requestAiDailyBrief(forceRefresh = false) {
+  state.aiDailyExpanded = true;
+  if (!state.aiStatus.configured) {
+    renderAiDailyBrief();
+    return;
+  }
+  if (state.aiDailyLoading) return;
+  state.aiDailyLoading = true;
+  state.aiDailyError = null;
+  renderAiDailyBrief();
+  try {
+    const res = await api("/api/ai/daily-brief", {
+      method: "POST",
+      body: JSON.stringify({ force_refresh: Boolean(forceRefresh) }),
+    });
+    if (res.ok && res.data) {
+      state.aiDailyBrief = res.data;
+    } else if (res.status === 503 || res.data?.configured === false) {
+      state.aiStatus.configured = false;
+      state.aiDailyBrief = null;
+    } else {
+      state.aiDailyError = res.data?.error || "AI 盤勢解讀暫時無法取得，請稍後再試。";
+    }
+  } catch {
+    state.aiDailyError = "連線逾時或發生錯誤，請稍後再試。";
+  } finally {
+    state.aiDailyLoading = false;
+    renderAiDailyBrief();
+  }
+}
+
+async function requestAiStockAnalysis(stock, forceRefresh = false) {
+  if (!stock || !stock.symbol) return;
+  const sym = stock.symbol;
+  if (!state.aiStatus.configured) {
+    state.aiStockError[sym] = null;
+    renderInspectorAiSlot(stock);
+    return;
+  }
+  if (state.aiStockLoading[sym]) return;
+  state.aiStockLoading[sym] = true;
+  state.aiStockError[sym] = null;
+  renderInspectorAiSlot(stock);
+  try {
+    const res = await api("/api/ai/stock-analysis", {
+      method: "POST",
+      body: JSON.stringify({ symbol: sym, force_refresh: Boolean(forceRefresh) }),
+    });
+    if (res.ok && res.data) {
+      const cacheKey = `${sym}::${state.activeSource}`;
+      state.aiStockCache[cacheKey] = res.data;
+    } else if (res.status === 503 || res.data?.configured === false) {
+      state.aiStatus.configured = false;
+    } else {
+      state.aiStockError[sym] = res.data?.error || "AI 個股診斷暫時無法取得，請稍後再試。";
+    }
+  } catch {
+    state.aiStockError[sym] = "連線逾時或發生錯誤，請稍後再試。";
+  } finally {
+    state.aiStockLoading[sym] = false;
+    const current = state.stocks.find((s) => s.symbol === state.selectedSymbol);
+    if (current && current.symbol === sym) renderInspectorAiSlot(current);
+  }
+}
+
+async function submitAiStockQuestion(stock, rawQuestion) {
+  if (!stock || !stock.symbol) return;
+  const sym = stock.symbol;
+  const question = String(rawQuestion || "").trim();
+  if (!question) {
+    state.aiQaError[sym] = "請先輸入想問的問題，或點擊上方快捷提問。";
+    renderInspectorAiSlot(stock);
+    return;
+  }
+  if (question.length > 400) {
+    state.aiQaError[sym] = "提問長度請控制在 400 字以內。";
+    renderInspectorAiSlot(stock);
+    return;
+  }
+  if (!state.aiStatus.configured) {
+    state.aiQaError[sym] = null;
+    renderInspectorAiSlot(stock);
+    return;
+  }
+  if (state.aiQaLoading[sym]) return;
+  state.aiQaLoading[sym] = true;
+  state.aiQaError[sym] = null;
+  state.aiQaDraft[sym] = "";
+  renderInspectorAiSlot(stock);
+  try {
+    const res = await api("/api/ai/stock-qa", {
+      method: "POST",
+      body: JSON.stringify({ symbol: sym, question }),
+    });
+    if (res.ok && res.data) {
+      if (!Array.isArray(state.aiQaHistory[sym])) state.aiQaHistory[sym] = [];
+      state.aiQaHistory[sym].unshift({
+        question: res.data.question || question,
+        answer: res.data.answer || "",
+        model: res.data.model || state.aiStatus.model,
+        generated_at: res.data.generated_at || "",
+        disclaimer: res.data.disclaimer || "",
+      });
+      if (state.aiQaHistory[sym].length > 6) {
+        state.aiQaHistory[sym] = state.aiQaHistory[sym].slice(0, 6);
+      }
+    } else if (res.status === 503 || res.data?.configured === false) {
+      state.aiStatus.configured = false;
+    } else {
+      state.aiQaError[sym] = res.data?.error || "AI 小助教暫時無法回答，請稍後再試。";
+    }
+  } catch {
+    state.aiQaError[sym] = "連線逾時或發生錯誤，請稍後再試。";
+  } finally {
+    state.aiQaLoading[sym] = false;
+    const current = state.stocks.find((s) => s.symbol === state.selectedSymbol);
+    if (current && current.symbol === sym) renderInspectorAiSlot(current);
+  }
+}
+
+function buildInspectorAiNodes(stock) {
+  const sym = stock.symbol;
+  const cacheKey = `${sym}::${state.activeSource}`;
+  const cachedData = state.aiStockCache[cacheKey] || null;
+  const isLoadingAnalysis = Boolean(state.aiStockLoading[sym]);
+  const analysisError = state.aiStockError[sym] || null;
+  const isConfigured = Boolean(state.aiStatus.configured);
+  const qaLoading = Boolean(state.aiQaLoading[sym]);
+  const qaError = state.aiQaError[sym] || null;
+  const qaList = Array.isArray(state.aiQaHistory[sym]) ? state.aiQaHistory[sym] : [];
+
+  const analysisBodyNodes = [];
+  if (!isConfigured) {
+    analysisBodyNodes.push(buildAiSetupCard(`啟用 ${stock.name} AI 深度診斷與走向推演`));
+  } else if (isLoadingAnalysis) {
+    analysisBodyNodes.push(
+      el("p", {
+        class: "muted-text",
+        text: `正在結合 ${stock.name}（${sym}）近 20 日走勢、MA20、RSI 與支撐壓力進行趨勢與風險診斷...`,
+      }),
+    );
+  } else if (analysisError) {
+    analysisBodyNodes.push(el("p", { class: "risk-note risk-note-warn", text: analysisError }));
+  } else if (cachedData && cachedData.analysis) {
+    const a = cachedData.analysis;
+    const kl = a.key_levels || {};
+    const metaParts = [
+      cachedData.model || state.aiStatus.model || "Gemini",
+      cachedData.generated_at ? `產出 ${formatTaipeiTime(cachedData.generated_at)}` : "",
+      cachedData.cached ? "快取命中" : "即時產出",
+    ].filter(Boolean);
+
+    analysisBodyNodes.push(
+      el("div", { class: "ai-analysis-stack" }, [
+        el("span", { class: "ai-meta-line", text: metaParts.join(" · ") }),
+        a.summary
+          ? el("div", { class: "ai-analysis-block" }, [
+              el("span", { class: "ai-block-label", text: "白話深度健檢" }),
+              el("p", { class: "ai-box-body", text: a.summary }),
+            ])
+          : null,
+        a.trend_outlook
+          ? el("div", { class: "ai-analysis-block" }, [
+              el("span", { class: "ai-block-label", text: "短中期趨勢與走向推演" }),
+              el("p", { class: "ai-box-body", text: a.trend_outlook }),
+            ])
+          : null,
+        kl.bullish_watch || kl.bearish_watch
+          ? el("div", { class: "ai-levels-row" }, [
+              el("div", { class: "ai-level-box is-bull" }, [
+                el("span", { class: "ai-block-label", text: "關鍵偏多觀察（站穩）" }),
+                el("div", { text: kl.bullish_watch || "--" }),
+              ]),
+              el("div", { class: "ai-level-box is-bear" }, [
+                el("span", { class: "ai-block-label", text: "關鍵轉弱警戒（跌破）" }),
+                el("div", { text: kl.bearish_watch || "--" }),
+              ]),
+            ])
+          : null,
+        a.action_plan
+          ? el("div", { class: "ai-analysis-block" }, [
+              el("span", { class: "ai-block-label", text: "紀律操作觀察計畫" }),
+              el("p", { class: "ai-box-body", text: a.action_plan }),
+            ])
+          : null,
+        a.risk_warning ? el("p", { class: "ai-caution", text: `風險提醒：${a.risk_warning}` }) : null,
+        cachedData.disclaimer ? el("p", { class: "ai-disclaimer", text: cachedData.disclaimer }) : null,
+      ]),
+    );
+  } else {
+    analysisBodyNodes.push(
+      el("p", {
+        class: "muted-text",
+        text: "點擊右側按鈕，由 Gemini 依據本系統已驗證的量化指標產出白話深度診斷、短中期趨勢走向與多空觀察價位。",
+      }),
+    );
+  }
+
+  const qaInput = el("input", {
+    id: "ai-qa-input",
+    type: "text",
+    maxlength: "400",
+    placeholder: isConfigured
+      ? `對 ${stock.name} 有疑問？例如：現在追高風險大嗎？`
+      : "設定 GEMINI_API_KEY 環境變數後即可啟用白話問答",
+    value: state.aiQaDraft[sym] || "",
+  });
+  qaInput.disabled = qaLoading;
+  qaInput.addEventListener("input", () => {
+    state.aiQaDraft[sym] = qaInput.value;
+  });
+
+  const qaForm = el(
+    "form",
+    {
+      id: "ai-qa-form",
+      class: "ai-qa-form",
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        submitAiStockQuestion(stock, qaInput.value);
+      },
+    },
+    [
+      qaInput,
+      el("button", {
+        type: "submit",
+        class: "btn btn-primary btn-sm",
+        text: qaLoading ? "思考中..." : "送出提問",
+        ...(qaLoading ? { disabled: "disabled" } : {}),
+      }),
+    ],
+  );
+
+  const qaSection = el("section", { class: "ai-qa-section", "aria-label": "個股白話問答小助教" }, [
+    el("div", {}, [
+      el("span", { class: "eyebrow", text: "AI Q&A ASSISTANT · 個股白話問答小助教" }),
+      el("p", {
+        class: "muted-text",
+        style: "margin-top: 2px;",
+        text: `以 ${stock.name}（${sym}）最新驗證行情與指標作答，不報明牌、不捏造價位。`,
+      }),
+    ]),
+    el(
+      "div",
+      { class: "qa-chip-row" },
+      AI_QUICK_QUESTIONS.map((qText) =>
+        el("button", {
+          type: "button",
+          class: "qa-chip",
+          text: qText,
+          ...(qaLoading ? { disabled: "disabled" } : {}),
+          onclick: () => {
+            qaInput.value = qText;
+            state.aiQaDraft[sym] = qText;
+            submitAiStockQuestion(stock, qText);
+          },
+        }),
+      ),
+    ),
+    qaForm,
+    !isConfigured ? buildAiSetupCard("啟用個股白話問答小助教") : null,
+    qaLoading
+      ? el("p", { class: "muted-text", text: `Gemini 正在整理 ${stock.name} 數據並撰寫白話回覆...` })
+      : null,
+    qaError ? el("p", { class: "risk-note risk-note-warn", text: qaError }) : null,
+    qaList.length
+      ? el(
+          "div",
+          { class: "ai-qa-list" },
+          qaList.map((item) =>
+            el("article", { class: "ai-qa-card" }, [
+              el("p", { class: "ai-qa-q", text: `問：${item.question}` }),
+              el("p", { class: "ai-qa-a", text: item.answer }),
+              el("span", {
+                class: "ai-meta-line",
+                text: [item.model || "Gemini", item.generated_at ? formatTaipeiTime(item.generated_at) : ""].filter(Boolean).join(" · "),
+              }),
+              item.disclaimer ? el("p", { class: "ai-disclaimer", text: item.disclaimer }) : null,
+            ]),
+          ),
+        )
+      : null,
+  ]);
+
+  return [
+    el("section", { class: "ai-inspector-section", "aria-label": "AI 深度診斷與走向推演" }, [
+      el("div", { class: "ai-box-head" }, [
+        el("div", {}, [
+          el("span", { class: "eyebrow", text: "GEMINI AI · 深度診斷與趨勢走向" }),
+        ]),
+        el("div", { class: "btn-group" }, [
+          el("button", {
+            id: "btn-ai-stock-analysis",
+            type: "button",
+            class: "btn btn-ghost btn-sm",
+            text: isLoadingAnalysis ? "分析中..." : (cachedData ? "重新分析" : "產出 AI 深度診斷"),
+            ...(isLoadingAnalysis ? { disabled: "disabled" } : {}),
+            onclick: () => requestAiStockAnalysis(stock, Boolean(cachedData)),
+          }),
+        ]),
+      ]),
+      ...analysisBodyNodes,
+    ]),
+    qaSection,
+  ];
+}
+
+function renderInspectorAiSlot(stock) {
+  const aiSlot = document.getElementById("inspector-ai");
+  if (!aiSlot || !stock) return;
+  aiSlot.replaceChildren(...buildInspectorAiNodes(stock));
+}
+
 function renderInspector(stock) {
   const panel = document.getElementById("stock-inspector");
   if (!stock) {
+    panel.dataset.symbol = "";
     panel.replaceChildren(el("p", { class: "muted-text", text: "請選擇左側標的檢視詳細診斷。" }));
     return;
   }
+
+  const sameSymbol = panel.dataset.symbol === stock.symbol;
+  const activeInQa = document.activeElement && document.activeElement.id === "ai-qa-input";
+  panel.dataset.symbol = stock.symbol;
 
   const chgCls = stock.change_pct >= 0 ? "pos" : "neg";
   const closePrice = isFiniteNum(stock.latest_close) ? Number(stock.latest_close) : null;
@@ -506,7 +1011,7 @@ function renderInspector(stock) {
     ? "依建議停損／停利前往模擬下單"
     : "前往模擬下單";
 
-  panel.replaceChildren(
+  const coreNodes = [
     el("div", { class: "inspector-header" }, [
       el("div", {}, [
         el("span", { class: "eyebrow", text: `${stock.symbol} · ${stock.ma_trend}` }),
@@ -580,7 +1085,20 @@ function renderInspector(stock) {
         onclick: () => removeWatchlistSymbol(stock.symbol),
       }),
     ]),
-  );
+  ];
+
+  let coreSlot = document.getElementById("inspector-core");
+  let aiSlot = document.getElementById("inspector-ai");
+  if (!coreSlot || !aiSlot) {
+    coreSlot = el("div", { id: "inspector-core" });
+    aiSlot = el("div", { id: "inspector-ai" });
+    panel.replaceChildren(coreSlot, aiSlot);
+  }
+  coreSlot.replaceChildren(...coreNodes);
+  // 若使用者正在同一檔標的的 AI 問答欄輸入中，背景更新不打斷輸入焦點
+  if (!(sameSymbol && activeInQa)) {
+    aiSlot.replaceChildren(...buildInspectorAiNodes(stock));
+  }
 }
 
 function renderAccountsBar(data) {
@@ -639,6 +1157,16 @@ function renderOverview(data) {
   const { portfolio, daily_report: report, stocks } = data;
   state.stocks = stocks;
   state.portfolio = portfolio || null;
+  if (data.active_source) {
+    if (state.activeSource !== data.active_source) {
+      state.activeSource = data.active_source;
+      state.aiDailyBrief = null;
+      state.aiDailyExpanded = false;
+      renderAiDailyBrief();
+    } else {
+      state.activeSource = data.active_source;
+    }
+  }
   renderAccountsBar(data);
 
   // 資料源指示與降級提示
@@ -2178,6 +2706,28 @@ function wireEvents() {
   const guideStep3 = document.getElementById("guide-step-3");
   if (guideStep3) guideStep3.addEventListener("click", () => switchTab("tab-forecast"));
 
+  const aiDailyBtn = document.getElementById("btn-ai-daily-brief");
+  if (aiDailyBtn) {
+    aiDailyBtn.addEventListener("click", () => {
+      if (state.aiDailyBrief && state.aiDailyExpanded) {
+        state.aiDailyExpanded = false;
+        renderAiDailyBrief();
+        return;
+      }
+      if (!state.aiStatus.configured) {
+        state.aiDailyExpanded = !state.aiDailyExpanded;
+        renderAiDailyBrief();
+        return;
+      }
+      if (state.aiDailyBrief) {
+        state.aiDailyExpanded = true;
+        renderAiDailyBrief();
+        return;
+      }
+      requestAiDailyBrief(false);
+    });
+  }
+
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest(".help-tip-btn[data-glossary]");
     if (!btn) return;
@@ -2956,7 +3506,7 @@ async function pollLiveStatus() {
 document.addEventListener("DOMContentLoaded", async () => {
   wireEvents();
   state.initialOverviewLoadedAt = Date.now();
-  await Promise.all([loadOverview(), loadPerformance(), loadSchedules(), loadRealityCheck(), loadClasses(), pollLiveStatus()]);
+  await Promise.all([loadOverview(), loadAiStatus(), loadPerformance(), loadSchedules(), loadRealityCheck(), loadClasses(), pollLiveStatus()]);
   setInterval(renderLiveSyncStatus, 1000);
   setInterval(pollLiveStatus, 5000);
 });
