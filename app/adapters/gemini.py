@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
 from urllib.request import Request, urlopen
 
-DEFAULT_GEMINI_MODEL = "gemini-4-neon"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_ENV_VAR = "GEMINI_API_KEY"
 GEMINI_MODEL_ENV_VAR = "GEMINI_MODEL"
@@ -82,10 +82,17 @@ class GeminiClient:
         timeout_sec: float = 25.0,
         dotenv_path: str | Path | None = None,
     ) -> None:
-        if env is not None:
-            source_env: Mapping[str, str] = env
+        self._static_env = env
+        self._dotenv_path = Path(dotenv_path) if dotenv_path is not None else DEFAULT_DOTENV_PATH
+        self._opener = opener or urlopen
+        self.timeout_sec = float(timeout_sec)
+        self._refresh_from_env()
+
+    def _refresh_from_env(self) -> None:
+        if self._static_env is not None:
+            source_env: Mapping[str, str] = self._static_env
         else:
-            dotenv_vals = _load_dotenv_file(Path(dotenv_path) if dotenv_path is not None else DEFAULT_DOTENV_PATH)
+            dotenv_vals = _load_dotenv_file(self._dotenv_path)
             merged = dict(dotenv_vals)
             # 系統環境變數優先於 .env（若系統環境變數為空字串不覆寫有效 .env 值）
             for k, v in os.environ.items():
@@ -95,20 +102,20 @@ class GeminiClient:
         self._api_key = str(source_env.get(GEMINI_ENV_VAR, "") or "").strip()
         raw_model = str(source_env.get(GEMINI_MODEL_ENV_VAR, "") or "").strip()
         self.model = validate_gemini_model(raw_model) if raw_model else DEFAULT_GEMINI_MODEL
-        self._opener = opener or urlopen
-        self.timeout_sec = float(timeout_sec)
 
     def __repr__(self) -> str:
         return f"GeminiClient(configured={self.is_configured()}, model={self.model!r})"
 
     def is_configured(self) -> bool:
         """回傳是否已透過環境變數設定 GEMINI_API_KEY。"""
+        self._refresh_from_env()
         return bool(self._api_key)
 
     def get_status(self) -> dict[str, Any]:
         """回傳可安全暴露給前端與健康檢查的狀態摘要（絕不含金鑰）。"""
+        self._refresh_from_env()
         return {
-            "configured": self.is_configured(),
+            "configured": bool(self._api_key),
             "model": self.model,
             "env_var": GEMINI_ENV_VAR,
         }
@@ -120,7 +127,7 @@ class GeminiClient:
         *,
         expect_json: bool = False,
         temperature: float = 0.35,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int = 4096,
     ) -> str:
         """呼叫 Gemini v1beta generateContent 並回傳純文字結果。"""
         if not self.is_configured():
