@@ -99,6 +99,25 @@ def _format_stock_context(
         f"系統建議停損價：{_fmt_num(stock.get('suggested_stop_loss'), suffix=' 元')}｜系統建議停利價：{_fmt_num(stock.get('suggested_take_profit'), suffix=' 元')}",
         f"近 20 日收盤走勢（sparkline）：{spark_summary}",
     ]
+    if any(
+        k in stock
+        for k in ("regime_label", "annualized_vol_pct", "tsmom_z", "suggested_position_pct")
+    ):
+        lines.append(
+            f"市場體制：{stock.get('regime_label') or '正常震盪'}｜"
+            f"年化波動率：{_fmt_num(stock.get('annualized_vol_pct'), suffix='%', decimals=1)}｜"
+            f"波動標準化動能 Z：{_fmt_num(stock.get('tsmom_z'), signed=True)}｜"
+            f"建議單標部位上限：{_fmt_num(stock.get('suggested_position_pct'), suffix='%', decimals=1)}"
+        )
+    risk_flags: list[str] = []
+    if stock.get("liquidity_warning"):
+        risk_flags.append("冷門低流動性警示")
+    if stock.get("attention_trap"):
+        risk_flags.append("爆量急衝追高警示")
+    if stock.get("lottery_risk"):
+        risk_flags.append("高波動樂透投機特徵")
+    if risk_flags:
+        lines.append(f"系統微結構與行為防呆警示：{'、'.join(risk_flags)}")
     return "\n".join(lines)
 
 
