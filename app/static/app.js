@@ -538,40 +538,42 @@ function renderAiDailyBrief() {
   ].filter(Boolean);
 
   box.replaceChildren(
-    el("div", { class: "ai-box-head" }, [
-      el("div", {}, [
-        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · AI 深度盤勢解讀" }),
-        el("span", { class: "ai-meta-line", text: metaParts.join(" · ") }),
+    ...[
+      el("div", { class: "ai-box-head" }, [
+        el("div", {}, [
+          el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · AI 深度盤勢解讀" }),
+          el("span", { class: "ai-meta-line", text: metaParts.join(" · ") }),
+        ]),
+        el("div", { class: "btn-group" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn-ghost btn-sm",
+            text: "重新產生",
+            onclick: () => requestAiDailyBrief(true),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-ghost btn-sm",
+            text: "收合",
+            onclick: () => {
+              state.aiDailyExpanded = false;
+              renderAiDailyBrief();
+            },
+          }),
+        ]),
       ]),
-      el("div", { class: "btn-group" }, [
-        el("button", {
-          type: "button",
-          class: "btn btn-ghost btn-sm",
-          text: "重新產生",
-          onclick: () => requestAiDailyBrief(true),
-        }),
-        el("button", {
-          type: "button",
-          class: "btn btn-ghost btn-sm",
-          text: "收合",
-          onclick: () => {
-            state.aiDailyExpanded = false;
-            renderAiDailyBrief();
-          },
-        }),
-      ]),
-    ]),
-    b.headline ? el("h3", { class: "ai-box-title", text: b.headline }) : null,
-    b.market_mood ? el("p", { class: "ai-box-body", text: b.market_mood }) : null,
-    focusPoints.length
-      ? el(
-          "ul",
-          { class: "ai-focus-list" },
-          focusPoints.map((pt) => el("li", { text: String(pt) })),
-        )
-      : null,
-    b.caution ? el("p", { class: "ai-caution", text: `留意風險：${b.caution}` }) : null,
-    d.disclaimer ? el("p", { class: "ai-disclaimer", text: d.disclaimer }) : null,
+      b.headline ? el("h3", { class: "ai-box-title", text: b.headline }) : null,
+      b.market_mood ? el("p", { class: "ai-box-body", text: b.market_mood }) : null,
+      focusPoints.length
+        ? el(
+            "ul",
+            { class: "ai-focus-list" },
+            focusPoints.map((pt) => el("li", { text: String(pt) })),
+          )
+        : null,
+      b.caution ? el("p", { class: "ai-caution", text: `留意風險：${b.caution}` }) : null,
+      d.disclaimer ? el("p", { class: "ai-disclaimer", text: d.disclaimer }) : null,
+    ].filter(Boolean),
   );
 }
 
@@ -796,6 +798,7 @@ function buildInspectorAiNodes(stock) {
 
   const qaInput = el("input", {
     id: "ai-qa-input",
+    name: "ai_qa_question",
     type: "text",
     maxlength: "400",
     placeholder: isConfigured
@@ -1884,7 +1887,8 @@ function describeSchedule(cfg) {
   return `進階設定（${cfg.raw}）`;
 }
 
-function buildScheduleEditor(cronExpr) {
+function buildScheduleEditor(cronExpr, jobName = "job") {
+  const safeKey = String(jobName || "job").replace(/[^a-zA-Z0-9_-]/g, "_");
   let cfg = parseCronToSimple(cronExpr);
   if (cfg.mode === "custom") {
     cfg = { mode: "custom", raw: cronExpr, hour: 9, minute: 0, every: 15, startHour: 9, endHour: 13, days: "1-5" };
@@ -1892,27 +1896,29 @@ function buildScheduleEditor(cronExpr) {
     cfg = { hour: 9, minute: 0, every: 15, startHour: 9, endHour: 13, days: "1-5", ...cfg };
   }
 
-  const modeSel = el("select", { "aria-label": "執行方式" }, [
+  const modeSel = el("select", { id: `sched-${safeKey}-mode`, name: `sched_${safeKey}_mode`, "aria-label": "執行方式" }, [
     el("option", { value: "fixed", text: "固定時間" }),
     el("option", { value: "interval", text: "時段輪詢" }),
     ...(cfg.mode === "custom" ? [el("option", { value: "custom", text: "進階格式" })] : []),
   ]);
   modeSel.value = cfg.mode;
 
-  const daysSel = el("select", { "aria-label": "執行星期" }, [
+  const daysSel = el("select", { id: `sched-${safeKey}-days`, name: `sched_${safeKey}_days`, "aria-label": "執行星期" }, [
     el("option", { value: "1-5", text: "週一至週五（開盤日）" }),
     el("option", { value: "*", text: "每天" }),
   ]);
   daysSel.value = cfg.days;
 
   const timeInput = el("input", {
+    id: `sched-${safeKey}-time`,
+    name: `sched_${safeKey}_time`,
     type: "time",
     class: "mono",
     "aria-label": "執行時間",
     value: `${pad2(cfg.hour)}:${pad2(cfg.minute)}`,
   });
 
-  const everySel = el("select", { "aria-label": "輪詢間隔" }, [
+  const everySel = el("select", { id: `sched-${safeKey}-every`, name: `sched_${safeKey}_every`, "aria-label": "輪詢間隔" }, [
     ...[5, 10, 15, 30, 60].map((m) => el("option", { value: String(m), text: `每 ${m} 分鐘` })),
   ]);
   if (![5, 10, 15, 30, 60].includes(cfg.every)) {
@@ -1922,12 +1928,19 @@ function buildScheduleEditor(cronExpr) {
 
   const hourOpts = () =>
     Array.from({ length: 24 }, (_, h) => el("option", { value: String(h), text: `${pad2(h)}:00` }));
-  const startSel = el("select", { "aria-label": "開始小時" }, hourOpts());
+  const startSel = el("select", { id: `sched-${safeKey}-start`, name: `sched_${safeKey}_start`, "aria-label": "開始小時" }, hourOpts());
   startSel.value = String(cfg.startHour);
-  const endSel = el("select", { "aria-label": "結束小時" }, hourOpts());
+  const endSel = el("select", { id: `sched-${safeKey}-end`, name: `sched_${safeKey}_end`, "aria-label": "結束小時" }, hourOpts());
   endSel.value = String(cfg.endHour);
 
-  const customInput = el("input", { type: "text", class: "mono input-compact", value: cfg.raw || cronExpr });
+  const customInput = el("input", {
+    id: `sched-${safeKey}-custom`,
+    name: `sched_${safeKey}_custom`,
+    type: "text",
+    class: "mono input-compact",
+    "aria-label": "自訂 Cron 格式",
+    value: cfg.raw || cronExpr,
+  });
   const previewEl = el("div", { class: "sched-preview" });
   const controlsRow = el("div", { class: "sched-controls" });
 
@@ -1981,10 +1994,16 @@ function renderSchedules(data) {
   if (!schedBody.contains(document.activeElement)) {
     schedBody.replaceChildren(
       ...data.schedules.map((s) => {
-        const editor = buildScheduleEditor(s.cron_expr);
-        const enabledChk = el("input", { type: "checkbox" });
-        enabledChk.checked = Boolean(s.enabled);
+        const safeKey = String(s.job_name || "job").replace(/[^a-zA-Z0-9_-]/g, "_");
+        const editor = buildScheduleEditor(s.cron_expr, s.job_name);
         const friendlyName = JOB_LABELS[s.job_name] || s.job_name;
+        const enabledChk = el("input", {
+          id: `sched-${safeKey}-enabled`,
+          name: `sched_${safeKey}_enabled`,
+          type: "checkbox",
+          "aria-label": `啟用 ${friendlyName}`,
+        });
+        enabledChk.checked = Boolean(s.enabled);
 
         return el("tr", {}, [
           el("td", { class: "wrap-cell" }, [
@@ -2256,26 +2275,28 @@ function renderPerformance(d) {
       );
     } else {
       chartWrap.replaceChildren(
-        el("div", { class: "perf-legend" }, [
-          el("div", { class: "perf-legend-items" }, [
-            el("span", { class: "perf-legend-item" }, [
-              el("span", { class: "legend-swatch legend-swatch-my" }),
-              el("span", { text: `我的含息總報酬 (${myRet >= 0 ? "+" : ""}${myRet.toFixed(2)}%)` }),
+        ...[
+          el("div", { class: "perf-legend" }, [
+            el("div", { class: "perf-legend-items" }, [
+              el("span", { class: "perf-legend-item" }, [
+                el("span", { class: "legend-swatch legend-swatch-my" }),
+                el("span", { text: `我的含息總報酬 (${myRet >= 0 ? "+" : ""}${myRet.toFixed(2)}%)` }),
+              ]),
+              el("span", { class: "perf-legend-item" }, [
+                el("span", { class: "legend-swatch legend-swatch-bm" }),
+                el("span", { text: `0050.TW 同期報酬 (${bmRet !== null ? `${bmRet >= 0 ? "+" : ""}${bmRet.toFixed(2)}%` : "--"})` }),
+              ]),
             ]),
-            el("span", { class: "perf-legend-item" }, [
-              el("span", { class: "legend-swatch legend-swatch-bm" }),
-              el("span", { text: `0050.TW 同期報酬 (${bmRet !== null ? `${bmRet >= 0 ? "+" : ""}${bmRet.toFixed(2)}%` : "--"})` }),
-            ]),
+            el("span", { class: "mono", text: `累計 ${snapshots.length} 個交易日快照` }),
           ]),
-          el("span", { class: "mono", text: `累計 ${snapshots.length} 個交易日快照` }),
-        ]),
-        buildPerformanceChart(snapshots),
-        snapshots.length === 1
-          ? el("p", {
-              class: "perf-chart-note",
-              text: `目前累計 1 個交易日快照（${snapshots[0].snapshot_date}），後續每日自動記錄後將連成完整雙折線走勢。`,
-            })
-          : null,
+          buildPerformanceChart(snapshots),
+          snapshots.length === 1
+            ? el("p", {
+                class: "perf-chart-note",
+                text: `目前累計 1 個交易日快照（${snapshots[0].snapshot_date}），後續每日自動記錄後將連成完整雙折線走勢。`,
+              })
+            : null,
+        ].filter(Boolean),
       );
     }
   }
@@ -2432,12 +2453,14 @@ async function loadRealityCheck() {
   }
 
   summaryEl.replaceChildren(
-    el("strong", {
-      class: "mono",
-      text: `資料源 ${d.source} ｜ 方向命中率 ${d.accuracy_pct}%（${d.directional_signals} 筆訊號）｜ 平均報酬 ${d.avg_signal_return_pct >= 0 ? "+" : ""}${d.avg_signal_return_pct}% ｜ 平均 ${d.horizon_days} 日波動 ${d.mae_pct}%`,
-    }),
-    extraChips.length ? el("div", { class: "reality-metrics" }, extraChips) : null,
-    el("p", { style: "margin: 8px 0 0;", text: d.calibration_hint }),
+    ...[
+      el("strong", {
+        class: "mono",
+        text: `資料源 ${d.source} ｜ 方向命中率 ${d.accuracy_pct}%（${d.directional_signals} 筆訊號）｜ 平均報酬 ${d.avg_signal_return_pct >= 0 ? "+" : ""}${d.avg_signal_return_pct}% ｜ 平均 ${d.horizon_days} 日波動 ${d.mae_pct}%`,
+      }),
+      extraChips.length ? el("div", { class: "reality-metrics" }, extraChips) : null,
+      el("p", { style: "margin: 8px 0 0;", text: d.calibration_hint }),
+    ].filter(Boolean),
   );
 
   const body = document.getElementById("reality-body");

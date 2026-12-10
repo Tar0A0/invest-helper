@@ -371,9 +371,10 @@ body {
 
 .account-select {
   height: 30px !important;
-  min-width: 190px;
-  max-width: 280px;
-  padding: 0 10px !important;
+  min-width: 240px;
+  max-width: 380px;
+  width: auto;
+  padding: 0 28px 0 10px !important;
   font-size: 0.82rem !important;
   font-weight: 600;
 }
@@ -422,6 +423,11 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.watchlist-form .input-compact {
+  width: 260px;
+  max-width: 100%;
 }
 
 .sched-editor {
