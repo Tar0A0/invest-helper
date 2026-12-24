@@ -27,15 +27,16 @@ CORE_TABLES: tuple[str, ...] = (
     "yahoo_category_quotes",
 )
 
-# 預設排程種子資料：對應「盤前、盤中、盤後、策略分析、白話日報」五個日常任務
+# 盤中報價由背景即時更新負責，排程只處理每天固定要做一次的事
 DEFAULT_SCHEDULES = (
-    ("fetch_pre_market", "fetch_pre", "30 8 * * 1-5", 1, 2, "盤前市場與新聞資料抓取"),
-    ("fetch_intraday", "fetch_intraday", "*/15 9-13 * * 1-5", 1, 1, "盤中定時輪詢報價"),
-    ("fetch_post_market", "fetch_post", "0 14 * * 1-5", 1, 2, "盤後完整日線資料抓取"),
-    ("run_strategy_analysis", "strategy", "30 14 * * 1-5", 1, 2, "每日數據驗證與白話策略評分"),
-    ("generate_daily_report", "daily_report", "0 15 * * 1-5", 1, 1, "產出每日盤後小白白話日報"),
-    ("sync_yahoo_classes", "sync_classes", "*/15 9-14 * * 1-5", 1, 2, "每日盤中與盤後同步 Yahoo 台股全類別與即時報價"),
+    ("fetch_pre_market", "fetch_pre", "30 8 * * 1-5", 1, 2, "盤前準備：更新行事曆、歷史日線與除權息"),
+    ("fetch_post_market", "fetch_post", "5 14 * * 1-5", 1, 2, "盤後結算：補齊當日日線、記錄趨勢狀態與資產快照"),
+    ("sync_yahoo_classes", "sync_classes", "30 14 * * 1-5", 1, 2, "同步全市場類股行情"),
 )
+# v2 以前的預設值；使用者沒改過才更新
+_OLD_CLASS_CRON = "*/15 9-14 * * 1-5"
+_OLD_POST_CRON = "0 14 * * 1-5"
+SCHEMA_VERSION = 2
 
 DEFAULT_WATCHLIST_SEEDS = (
     ("0050.TW", "台灣 50 ETF"),
@@ -123,10 +124,66 @@ def _today_taipei() -> str:
     return datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
 
 
+def backup_database(path: Path) -> Path:
+    """升級前用 SQLite 線上備份 API 複製一份（含 WAL 中尚未寫回的資料）。"""
+    target = path.with_name(f"{path.stem}.backup-{datetime.now(TAIPEI_TZ):%Y%m%d-%H%M%S}.db")
+    src, dst = sqlite3.connect(str(path)), sqlite3.connect(str(target))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return target
+
+
+def _upgrade_to_v2(conn: sqlite3.Connection) -> None:
+    """重建 orders 以支援掛單狀態，並淘汰舊版只做做樣子的排程。"""
+    if "price_type" not in _table_columns(conn, "orders"):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("ALTER TABLE orders RENAME TO _orders_v1;")
+            schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+            start = schema_sql.index("CREATE TABLE IF NOT EXISTS orders")
+            conn.execute(schema_sql[start : schema_sql.index(";", schema_sql.index("created_at", start)) + 1])
+            conn.execute(
+                """
+                INSERT INTO orders (id, account_id, symbol, side, order_type, quantity, price, fee, tax, realized_pnl,
+                                    max_loss_estimate, confirmed_by_user, status, reject_reason, filled_at,
+                                    mindset_tags, journal_note, created_at)
+                SELECT id, account_id, symbol, side, order_type, quantity, price, fee, tax, realized_pnl,
+                       max_loss_estimate, confirmed_by_user, status, reject_reason,
+                       CASE WHEN status = 'FILLED' THEN created_at END,
+                       mindset_tags, journal_note, created_at
+                FROM _orders_v1;
+                """
+            )
+            conn.execute("DROP TABLE _orders_v1;")
+    with conn:
+        conn.execute(
+            """UPDATE schedule_configs SET enabled = 0
+               WHERE job_name IN ('fetch_intraday', 'run_strategy_analysis', 'generate_daily_report');"""
+        )
+        for name, old in (("sync_yahoo_classes", _OLD_CLASS_CRON), ("fetch_post_market", _OLD_POST_CRON)):
+            _, _, cron, _, _, desc = next(row for row in DEFAULT_SCHEDULES if row[0] == name)
+            conn.execute(
+                "UPDATE schedule_configs SET cron_expr = ?, description = ? WHERE job_name = ? AND cron_expr = ?;",
+                (cron, desc, name, old),
+            )
+
+
 def init_db(db_path: str | Path) -> None:
-    """建立資料表並寫入預設風控參數、多帳戶與排程設定（可重複安全執行，含舊版資料庫無痛平滑升級）。"""
+    """建立資料表並寫入預設值；舊版資料庫會先自動備份再升級（可重複執行）。"""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > 0:
+        probe = sqlite3.connect(str(path))
+        try:
+            version = int(probe.execute("PRAGMA user_version;").fetchone()[0])
+            has_tables = probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1;").fetchone()
+        finally:
+            probe.close()
+        if has_tables and version < SCHEMA_VERSION:
+            backup_database(path)
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
 
     conn = get_connection(path)
@@ -223,7 +280,12 @@ def init_db(db_path: str | Path) -> None:
             with conn:
                 conn.execute("ALTER TABLE risk_lockouts ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;")
 
+        if int(conn.execute("PRAGMA user_version;").fetchone()[0]) < SCHEMA_VERSION:
+            _upgrade_to_v2(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
         with conn:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status, trade_date);")
             # 確保新欄位索引在遷移完成後建立（避免舊庫缺欄位報錯）
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_orders_account_created ON orders (account_id, created_at DESC);"

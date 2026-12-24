@@ -1,10 +1,9 @@
-"""市場資料來源介面（Adapter Pattern），支援模擬市場與真實券商/行情 API 無縫切換。"""
+"""各行情來源共用的日線格式。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
 
 
 @dataclass(frozen=True)
@@ -18,14 +17,4 @@ class Quote:
     low: float
     close: float
     volume: int
-    source: str = "mock"
-
-
-class MarketDataAdapter(Protocol):
-    """市場資料轉接器介面（未來對接 FinMind / Fugle / Yahoo Finance / Alpaca 時實作此協定）。"""
-
-    source_name: str
-
-    def fetch_quotes(self, symbols: list[str]) -> list[Quote]:
-        """抓取指定標的清單的最新報價。"""
-        ...
+    source: str = "yahoo"

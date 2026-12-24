@@ -14,11 +14,10 @@ from pathlib import Path
 from unittest import mock
 
 from app.adapters.base import Quote
-from app.core.broker import execute_order, preview_order
-from app.core.risk_guard import OrderRequest
 from app.core.scheduler import TaskScheduler
 from app.core.validator import save_validated_quotes, validate_quotes
 from app.db.database import CORE_TABLES, db_health_check, get_connection, init_db
+from tests.fakes import FakeRealtime, FakeYahoo, taipei
 from app.web import AppService, _sanitize_csv_cell, create_server
 
 
@@ -51,7 +50,7 @@ class DatabaseReliabilityTest(unittest.TestCase):
         self.assertIsNone(health["error"])
         for tbl in CORE_TABLES:
             self.assertIn(tbl, health["table_counts"])
-        self.assertEqual(health["table_counts"]["schedule_configs"], 6)
+        self.assertEqual(health["table_counts"]["schedule_configs"], 3)
         self.assertEqual(health["table_counts"]["watchlist"], 5)
 
     def test_health_check_missing_file_does_not_create_db(self) -> None:
@@ -224,7 +223,9 @@ class ServiceAndCsvSecurityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp_dir.name) / "eng_service.db"
-        self.service = AppService(db_path=self.db_path, adapter_seed=7, default_source="mock")
+        self.service = AppService(
+            self.db_path, yahoo_adapter=FakeYahoo(), realtime_adapter=FakeRealtime(), clock=lambda: taipei(10)
+        )
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
@@ -283,6 +284,7 @@ class ServiceAndCsvSecurityTest(unittest.TestCase):
             out["rsi14_mock_passthrough"] = 58.1
             return out
 
+        self.service.refresh_market()
         with mock.patch("app.web.analyze_quotes", side_effect=wrapped_analyze):
             overview = self.service.get_overview()
 
@@ -296,25 +298,9 @@ class ServiceAndCsvSecurityTest(unittest.TestCase):
     def test_service_get_health_payload(self) -> None:
         health = self.service.get_health()
         self.assertEqual(health["status"], "ok")
-        self.assertEqual(health["active_source"], "mock")
         self.assertTrue(health["database"]["ok"])
-        self.assertEqual(health["schedule_count"], 6)
         self.assertIn("enabled", health["live_updater"])
         self.assertIn("running", health["live_updater"])
-
-    def test_broker_rejects_nan_take_profit_safely(self) -> None:
-        conn = get_connection(self.db_path)
-        try:
-            req = OrderRequest("2330.TW", "BUY", 10, 100.0, stop_loss_price=95.0, confirmed_by_user=True)
-            ok, check, filled = execute_order(conn, req, take_profit_price=float("nan"), source="mock")
-            self.assertFalse(ok)
-            self.assertIsNone(filled)
-            self.assertTrue(check.reasons)
-
-            preview = preview_order(conn, OrderRequest("2330.TW", "", 10, 100.0, confirmed_by_user=False), source="mock")
-            self.assertFalse(preview.allowed)
-        finally:
-            conn.close()
 
     def test_live_updater_runs_initial_tick_and_immediate_on_resume_or_shorten(self) -> None:
         v0 = self.service.get_live_state()["data_version"]
@@ -334,7 +320,6 @@ class ServiceAndCsvSecurityTest(unittest.TestCase):
             self.assertIsNotNone(st1["last_tick_at"])
             self.assertIsNotNone(st1["next_tick_at"])
             self.assertIsNotNone(st1["server_time"])
-            self.assertEqual(st1["active_source"], "mock")
             self.assertIn("sync_status", st1)
 
             # 暫停後再切回啟用，應立刻觸發一輪更新而不需等滿 60 秒
@@ -360,59 +345,25 @@ class ServiceAndCsvSecurityTest(unittest.TestCase):
         finally:
             self.service.stop_live_updater()
 
-    def test_job_fetch_market_does_not_hold_db_lock_during_yahoo_network_call(self) -> None:
-        entered = threading.Event()
-        release = threading.Event()
-        ts = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)
+    def test_refresh_does_not_hold_db_lock_during_network_call(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        original = self.service.yahoo_adapter.fetch_history
 
-        class _SlowYahooAdapter:
-            source_name = "yahoo"
+        def slow(symbol: str) -> object:
+            entered.set()
+            release.wait(timeout=5)
+            return original(symbol)
 
-            def __init__(self) -> None:
-                self.last_errors: dict[str, str] = {}
-
-            def fetch_quotes(self, symbols: list[str]) -> list[Quote]:
-                entered.set()
-                release.wait(timeout=5)
-                return [Quote(sym, ts, 100.0, 105.0, 99.0, 103.0, 12000, "yahoo") for sym in symbols]
-
-        self.service.yahoo_adapter = _SlowYahooAdapter()  # type: ignore[assignment]
-        self.service.active_source = "yahoo"
-
+        self.service.yahoo_adapter.fetch_history = slow
         holder: dict[str, object] = {}
-        t = threading.Thread(target=lambda: holder.setdefault("res", self.service.job_fetch_market()))
+        t = threading.Thread(target=lambda: holder.setdefault("res", self.service.refresh_market()))
         t.start()
         self.assertTrue(entered.wait(timeout=3))
-
-        # 外部抓 Yahoo 進行中時，get_live_state 與 get_overview 皆不應被鎖住
-        live = self.service.get_live_state()
-        self.assertEqual(live["active_source"], "yahoo")
-        overview = self.service.get_overview()
-        self.assertEqual(overview["active_source"], "yahoo")
-
+        # 下載進行中，查詢不應被鎖住
+        self.assertEqual(len(self.service.get_overview()["stocks"]), 5)
         release.set()
-        t.join(timeout=5)
-        status, saved, err = holder["res"]  # type: ignore[misc]
-        self.assertEqual(status, "SUCCESS")
-        self.assertEqual(saved, 5)
-        self.assertIsNone(err)
-
-    def test_stale_yahoo_categories_triggers_background_sync(self) -> None:
-        stale_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn = get_connection(self.db_path)
-        try:
-            with conn:
-                conn.execute(
-                    "INSERT INTO yahoo_categories (category_key, group_type, name, updated_at) VALUES ('sec:stale', '上市', '半導體', ?);",
-                    (stale_iso,),
-                )
-        finally:
-            conn.close()
-
-        with mock.patch.object(self.service, "start_async_class_sync", return_value=(True, {})) as m_sync:
-            triggered = self.service._maybe_trigger_stale_class_sync()
-        self.assertTrue(triggered)
-        m_sync.assert_called_once()
+        t.join(timeout=10)
+        self.assertEqual(holder["res"][0], "SUCCESS")  # type: ignore[index]
 
 
 class _FakeSocket:
@@ -439,7 +390,7 @@ def _dispatch_http(server: object, method: str, path: str, body: dict | None = N
     payload = json.dumps(body).encode("utf-8") if body is not None else b""
     header_lines = [
         f"{method} {path} HTTP/1.1",
-        "Host: 127.0.0.1",
+        f"Host: 127.0.0.1:{server.server_address[1]}",  # type: ignore[attr-defined]
         "Connection: close",
     ]
     if body is not None:
@@ -468,8 +419,9 @@ class HttpHardeningTest(unittest.TestCase):
             db_path=self.db_path,
             host="127.0.0.1",
             port=0,
-            adapter_seed=11,
-            default_source="mock",
+            yahoo_adapter=FakeYahoo(),
+            realtime_adapter=FakeRealtime(),
+            clock=lambda: taipei(10),
         )
 
     def tearDown(self) -> None:
@@ -494,9 +446,7 @@ class HttpHardeningTest(unittest.TestCase):
         self._assert_security_headers(headers_h)
         data = json.loads(body_h.decode("utf-8"))
         self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["active_source"], "mock")
         self.assertTrue(data["database"]["ok"])
-        self.assertEqual(data["schedule_count"], 6)
         self.assertIn("live_updater", data)
 
         # 3. 靜態頁、404 與 CSV 匯出也必須包含安全標頭
@@ -522,7 +472,7 @@ class HttpHardeningTest(unittest.TestCase):
             self.assertEqual(status, 500)
             self._assert_security_headers(headers)
             body = json.loads(raw.decode("utf-8"))
-            self.assertEqual(body, {"error": "伺服器內部錯誤，請稍後再試"})
+            self.assertEqual(body, {"error": "伺服器內部錯誤，詳情請看主控台訊息"})
             self.assertNotIn("SECRET_DB_TOKEN_123", raw.decode("utf-8"))
 
         # POST 內部未預期例外 -> 500
@@ -530,7 +480,7 @@ class HttpHardeningTest(unittest.TestCase):
             status, headers, raw = _dispatch_http(self.server, "POST", "/api/classes/sync", {})
             self.assertEqual(status, 500)
             self._assert_security_headers(headers)
-            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，請稍後再試"})
+            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，詳情請看主控台訊息"})
             self.assertNotIn("POST_SECRET_TRACE", raw.decode("utf-8"))
 
         # PUT 內部未預期例外 -> 500
@@ -540,7 +490,7 @@ class HttpHardeningTest(unittest.TestCase):
             )
             self.assertEqual(status, 500)
             self._assert_security_headers(headers)
-            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，請稍後再試"})
+            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，詳情請看主控台訊息"})
             self.assertNotIn("PUT_SECRET_TRACE", raw.decode("utf-8"))
 
         # DELETE 內部未預期例外 -> 500
@@ -548,7 +498,7 @@ class HttpHardeningTest(unittest.TestCase):
             status, headers, raw = _dispatch_http(self.server, "DELETE", "/api/watchlist/2330.TW")
             self.assertEqual(status, 500)
             self._assert_security_headers(headers)
-            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，請稍後再試"})
+            self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "伺服器內部錯誤，詳情請看主控台訊息"})
             self.assertNotIn("DEL_SECRET_TRACE", raw.decode("utf-8"))
 
 

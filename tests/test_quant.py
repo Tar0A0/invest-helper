@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
-from app.adapters.base import Quote
-from app.core.reality_check import _compute_max_drawdown_pct, evaluate_strategy_accuracy
 from app.core.risk_guard import OrderRequest, RiskGuard
 from app.core.strategy import _classify_rsi, analyze_quotes
-from app.core.validator import save_validated_quotes, validate_quotes
 from app.db.database import get_connection, init_db
 
 
@@ -111,81 +108,6 @@ class QuantMetricsTest(unittest.TestCase):
         at_high = analyze_quotes("2454.TW", "聯發科", _make_close_only_quotes([100.0 + i * 1.5 for i in range(20)]))
         self.assertLess(at_high["suggested_stop_loss"], at_high["latest_close"])
         self.assertGreater(at_high["suggested_take_profit"], at_high["latest_close"])
-
-    def test_reality_check_extended_metrics(self) -> None:
-        # 驗證最大回撤計算邏輯：+10% -> -20% -> +5% 應為 20.0%
-        self.assertAlmostEqual(_compute_max_drawdown_pct([10.0, -20.0, 5.0]), 20.0, places=2)
-        self.assertEqual(_compute_max_drawdown_pct([5.0, 3.0, 4.0]), 0.0)
-        self.assertEqual(_compute_max_drawdown_pct([]), 0.0)
-
-        conn = get_connection(self.db_path)
-        try:
-            base = datetime(2026, 8, 1, tzinfo=timezone.utc)
-            # 構造包含先漲、過熱回檔、再震盪反彈的 50 日序列，同時觸發正向與負向訊號結果
-            prices = [
-                100.0, 100.5, 101.0, 101.2, 101.8, 102.0, 102.5, 103.0, 103.2, 103.8,
-                104.0, 104.5, 105.0, 105.2, 105.8, 106.0, 106.5, 107.0, 107.5, 108.0,
-                109.5, 111.0, 113.0, 116.0, 120.0, 118.0, 114.0, 110.0, 106.0, 103.0,
-                104.0, 106.0, 109.0, 112.0, 115.0, 111.0, 107.0, 104.0, 101.0, 102.0,
-                104.0, 106.5, 109.0, 112.0, 116.0, 119.0, 115.0, 112.0, 114.0, 117.0,
-            ]
-            quotes = [
-                Quote(
-                    "2330.TW",
-                    base + timedelta(days=i),
-                    p,
-                    round(p * 1.015, 2),
-                    round(p * 0.985, 2),
-                    p,
-                    15000 + (8000 if i % 5 == 0 else 0),
-                    "yahoo",
-                )
-                for i, p in enumerate(prices)
-            ]
-            res_val = validate_quotes(quotes, max_daily_change_pct=0.25, now=base + timedelta(days=60))
-            save_validated_quotes(conn, res_val)
-
-            rc = evaluate_strategy_accuracy(conn, {"2330.TW": "台積電"}, source="yahoo", horizon_days=5)
-            self.assertIn("max_drawdown_pct", rc)
-            self.assertIn("profit_factor", rc)
-            self.assertIn("win_loss_ratio", rc)
-            self.assertGreater(rc["directional_signals"], 0)
-            self.assertGreater(rc["max_drawdown_pct"], 0.0)
-            self.assertIsNotNone(rc["profit_factor"])
-            self.assertIsNotNone(rc["win_loss_ratio"])
-            self.assertGreater(rc["profit_factor"], 0.0)
-            self.assertGreater(rc["win_loss_ratio"], 0.0)
-            self.assertIn("最大回撤", rc["calibration_hint"])
-            self.assertIn("盈虧比", rc["calibration_hint"])
-        finally:
-            conn.close()
-
-    def test_reality_check_no_losses_returns_null_profit_factor(self) -> None:
-        conn = get_connection(self.db_path)
-        try:
-            base = datetime(2026, 8, 1, tzinfo=timezone.utc)
-            # 穩步緩漲且量能微放，所有順勢買進訊號 5 日後皆為正報酬（無虧損）
-            prices = [round(100.0 * (1.006 ** i), 2) for i in range(40)]
-            quotes = [
-                Quote(
-                    "0050.TW",
-                    base + timedelta(days=i),
-                    p,
-                    round(p * 1.005, 2),
-                    round(p * 0.995, 2),
-                    p,
-                    10000 + i * 600,
-                    "yahoo",
-                )
-                for i, p in enumerate(prices)
-            ]
-            save_validated_quotes(conn, validate_quotes(quotes, now=base + timedelta(days=50)))
-            rc = evaluate_strategy_accuracy(conn, {"0050.TW": "台灣50"}, source="yahoo", horizon_days=5)
-            self.assertEqual(rc["max_drawdown_pct"], 0.0)
-            self.assertIsNone(rc["profit_factor"])
-            self.assertIsNone(rc["win_loss_ratio"])
-        finally:
-            conn.close()
 
     def test_risk_guard_wide_stop_loss_warning_without_blocking(self) -> None:
         guard = RiskGuard()

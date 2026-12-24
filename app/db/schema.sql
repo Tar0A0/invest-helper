@@ -83,29 +83,33 @@ CREATE TABLE IF NOT EXISTS positions (
     PRIMARY KEY (account_id, symbol)
 );
 
--- 6. 模擬交易紀錄表：記錄每一筆下單、費稅成本、已實現損益、心態標籤與復盤筆記
+-- 6. 委託與成交紀錄表：掛單（PENDING）→ 成交／取消／到期／拒絕，成交後才有 price、費稅與損益
 CREATE TABLE IF NOT EXISTS orders (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id        INTEGER NOT NULL DEFAULT 1,
     symbol            TEXT    NOT NULL,
     side              TEXT    NOT NULL CHECK (side IN ('BUY', 'SELL')),
     order_type        TEXT    NOT NULL CHECK (order_type IN ('MANUAL', 'STOP_LOSS', 'TAKE_PROFIT')),
+    price_type        TEXT    NOT NULL DEFAULT 'MARKET' CHECK (price_type IN ('MARKET', 'LIMIT')),
+    limit_price       REAL    CHECK (limit_price IS NULL OR limit_price > 0),
     quantity          INTEGER NOT NULL CHECK (quantity > 0),
-    price             REAL    NOT NULL CHECK (price > 0),
+    price             REAL    CHECK (price IS NULL OR price > 0),   -- 成交均價；未成交為 NULL
     fee               REAL    NOT NULL DEFAULT 0 CHECK (fee >= 0),
     tax               REAL    NOT NULL DEFAULT 0 CHECK (tax >= 0),
     realized_pnl      REAL,
-    max_loss_estimate REAL    NOT NULL DEFAULT 0 CHECK (max_loss_estimate >= 0), -- 下單前估算最大可能虧損
+    max_loss_estimate REAL    NOT NULL DEFAULT 0 CHECK (max_loss_estimate >= 0),
     confirmed_by_user INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_by_user IN (0, 1)),
-    status            TEXT    NOT NULL CHECK (status IN ('FILLED', 'REJECTED', 'LOCKED')),
+    status            TEXT    NOT NULL CHECK (status IN ('PENDING', 'FILLED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'LOCKED')),
     reject_reason     TEXT,
+    reserved_cash     REAL    NOT NULL DEFAULT 0 CHECK (reserved_cash >= 0), -- 買進掛單圈存金額
+    stop_loss_price   REAL,
+    take_profit_price REAL,
+    trade_date        TEXT,                                          -- 委託有效的交易日（台北）
+    filled_at         TEXT,
     mindset_tags      TEXT    NOT NULL DEFAULT '',
     journal_note      TEXT    NOT NULL DEFAULT '',
     created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
-
-CREATE INDEX IF NOT EXISTS idx_orders_created_at
-    ON orders (created_at DESC);
 
 -- 7. 防呆風控設定表（單例模式 id = 1）：控制單一標的上限與防上頭冷靜機制
 CREATE TABLE IF NOT EXISTS risk_settings (
@@ -253,4 +257,42 @@ CREATE TABLE IF NOT EXISTS watchlist (
     symbol   TEXT PRIMARY KEY,
     name     TEXT NOT NULL,
     added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 14. 即時快照（證交所基本市況報導，含五檔）
+CREATE TABLE IF NOT EXISTS live_quotes (
+    symbol     TEXT PRIMARY KEY,
+    trade_date TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
+
+-- 15. 證交所公告休市日
+CREATE TABLE IF NOT EXISTS market_holidays (
+    day  TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calendar_years (
+    year       INTEGER PRIMARY KEY,
+    updated_at TEXT NOT NULL
+);
+
+-- 16. 每檔歷史日線與除權息的同步狀態
+CREATE TABLE IF NOT EXISTS symbol_sync (
+    symbol       TEXT PRIMARY KEY,
+    synced_at    TEXT,
+    attempted_at TEXT NOT NULL,
+    last_error   TEXT
+);
+
+-- 17. 股票分割／配股已調整紀錄（避免重複調整）
+CREATE TABLE IF NOT EXISTS split_logs (
+    account_id    INTEGER NOT NULL,
+    symbol        TEXT    NOT NULL,
+    ex_date       TEXT    NOT NULL,
+    ratio         REAL    NOT NULL,
+    shares_before INTEGER NOT NULL,
+    shares_delta  INTEGER NOT NULL,
+    applied_at    TEXT    NOT NULL,
+    PRIMARY KEY (account_id, symbol, ex_date)
 );

@@ -82,6 +82,8 @@ def validate_quotes(
     max_future_time = ref_now + timedelta(minutes=5)
     last_time_by_symbol: dict[str, datetime] = {}
     last_close_by_symbol: dict[str, float] = dict(prev_closes or {})
+    # 被漲跌幅門檻擋下的前一筆收盤：若下一筆也在同一價位，代表是真實跳空（減資、新上市蜜月期）而非髒資料
+    jump_close_by_symbol: dict[str, float] = {}
 
     for quote in quotes:
         if quote is None or not all(
@@ -162,7 +164,10 @@ def validate_quotes(
         ref_close = _parse_finite_float(last_close_by_symbol.get(symbol))
         if ref_close is not None and ref_close > 0:
             change_pct = abs(close_p - ref_close) / ref_close
-            if change_pct > max_daily_change_pct:
+            pending_jump = jump_close_by_symbol.pop(symbol, None)
+            confirmed = pending_jump is not None and abs(close_p - pending_jump) / pending_jump <= max_daily_change_pct
+            if change_pct > max_daily_change_pct and not confirmed:
+                jump_close_by_symbol[symbol] = close_p
                 reject(f"單筆漲跌幅達 {change_pct:.1%}，超過安全門檻 {max_daily_change_pct:.0%}")
                 continue
 

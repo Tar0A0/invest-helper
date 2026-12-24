@@ -1,321 +1,180 @@
-"""模擬撮合與多帳戶帳務模組：台股費稅試算、純市價防作弊撮合、股利自動入帳、績效快照與復盤紀錄。"""
+"""模擬券商：委託、五檔撮合、費稅、除權息與績效。
+
+設計原則：
+- 成交價一律來自證交所當下五檔，使用者送來的價格只當作限價條件。
+- 非盤中送出的委託會留在 PENDING，等下一個交易時段才撮合；當日沒成交就到期。
+- 任何改變現金或持股的動作都在 BEGIN IMMEDIATE 交易內完成，避免併發重複扣款。
+"""
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any, Iterator
 
+from app.adapters.twse import BookQuote
+from app.core.market_calendar import CLOSE_TIME, CLOSING_PASS_END, TradingCalendar, iso_utc, taipei_date_of, to_taipei
 from app.core.risk_guard import OrderRequest, RiskCheckResult, RiskGuard
 from app.core.trading_rules import (
     MINDSET_TAGS,
     calculate_tw_trade_costs,
     estimate_roundtrip_max_loss,
+    is_valid_tick,
     normalize_mindset_tags,
+    price_limit_range,
     summarize_mindset_performance,
+    tick_size,
+    walk_book,
 )
 
-TAIPEI_TZ = timezone(timedelta(hours=8))
 BENCHMARK_SYMBOL = "0050.TW"
+PRICE_SOURCE = "yahoo"
+PENDING_BUYS = "account_id = ? AND status = 'PENDING' AND side = 'BUY'"
 
 
-def _to_utc(now: datetime | None = None) -> datetime:
-    dt = now or datetime.now(timezone.utc)
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-
-
-def _iso_now(now: datetime | None = None) -> str:
-    return _to_utc(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+@contextmanager
+def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """取得寫入鎖後才讀取餘額；若外層已在交易中則直接沿用。"""
+    if conn.in_transaction:
+        yield
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        yield
 
 
 def _taipei_date(now: datetime | None = None) -> str:
-    return _to_utc(now).astimezone(TAIPEI_TZ).strftime("%Y-%m-%d")
-
-
-def _encode_tags(tags: list[str] | str | None) -> str:
-    return ",".join(normalize_mindset_tags(tags))
+    return to_taipei(now).strftime("%Y-%m-%d")
 
 
 def _decode_tags(raw: str | list[str] | None) -> list[str]:
     return normalize_mindset_tags(raw)
 
 
-def _sync_legacy_account_state(
-    conn: sqlite3.Connection,
-    *,
-    initial_cash: float,
-    cash_balance: float,
-    daily_realized_pnl: float,
-    now_iso: str,
-) -> None:
-    """保持舊版單例 account_state(id=1) 與 accounts(id=1) 同步，確保既有查詢相容。"""
-    conn.execute(
+def _encode_tags(tags: list[str] | str | None) -> str:
+    return ",".join(normalize_mindset_tags(tags))
+
+
+# ---------------------------------------------------------------- 報價
+
+
+def load_live_books(conn: sqlite3.Connection) -> dict[str, BookQuote]:
+    books: dict[str, BookQuote] = {}
+    for row in conn.execute("SELECT symbol, payload FROM live_quotes;").fetchall():
+        data = json.loads(row["payload"])
+        data["asks"] = [tuple(x) for x in data.get("asks") or []]
+        data["bids"] = [tuple(x) for x in data.get("bids") or []]
+        books[row["symbol"]] = BookQuote(**data)
+    return books
+
+
+def drop_outdated_books(conn: sqlite3.Connection, books: dict[str, BookQuote]) -> dict[str, BookQuote]:
+    """證交所有多台伺服器，偶爾回傳較舊的快照；時間倒退的一律換回已存的那份，避免用過時價格成交。"""
+    saved = load_live_books(conn)
+    return {s: saved[s] if s in saved and saved[s].trade_time > b.trade_time else b for s, b in books.items()}
+
+
+def save_live_books(conn: sqlite3.Connection, books: dict[str, BookQuote], now: datetime | None = None) -> None:
+    with _transaction(conn):
+        conn.executemany(
+            "INSERT OR REPLACE INTO live_quotes (symbol, trade_date, payload, fetched_at) VALUES (?, ?, ?, ?);",
+            [(b.symbol, b.trade_date, json.dumps(b.to_dict(), ensure_ascii=False), iso_utc(now)) for b in books.values()],
+        )
+
+
+def get_latest_prices(conn: sqlite3.Connection) -> dict[str, float]:
+    """每檔最新可用價格：日線與即時快照取日期較新者（同日以即時為準）。"""
+    rows = conn.execute(
         """
-        INSERT INTO account_state (id, initial_cash, cash_balance, daily_realized_pnl, updated_at)
-        VALUES (1, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            initial_cash = excluded.initial_cash,
-            cash_balance = excluded.cash_balance,
-            daily_realized_pnl = excluded.daily_realized_pnl,
-            updated_at = excluded.updated_at;
+        SELECT q.symbol, q.close, q.quote_time FROM market_quotes q
+        INNER JOIN (SELECT symbol, MAX(quote_time) AS t FROM market_quotes WHERE source = ? GROUP BY symbol) m
+            ON q.symbol = m.symbol AND q.quote_time = m.t
+        WHERE q.source = ?;
         """,
-        (round(initial_cash, 2), round(cash_balance, 2), round(daily_realized_pnl, 2), now_iso),
-    )
+        (PRICE_SOURCE, PRICE_SOURCE),
+    ).fetchall()
+    dated = {r["symbol"]: (taipei_date_of(r["quote_time"]), float(r["close"])) for r in rows}
+    for symbol, book in load_live_books(conn).items():
+        price = book.reference_price
+        if price is not None and (symbol not in dated or book.trade_date >= dated[symbol][0]):
+            dated[symbol] = (book.trade_date, price)
+    return {symbol: price for symbol, (_, price) in dated.items()}
 
 
-def _ensure_account(
-    conn: sqlite3.Connection,
-    account_id: int = 1,
-    *,
-    now: datetime | None = None,
-) -> sqlite3.Row:
-    """取得指定帳戶並在台北跨日時自動歸零 daily_realized_pnl。"""
+# ---------------------------------------------------------------- 帳戶
+
+
+def _ensure_account(conn: sqlite3.Connection, account_id: int = 1, *, now: datetime | None = None) -> sqlite3.Row:
+    """讀取帳戶；台北跨日時把當日已實現損益歸零。"""
     row = conn.execute("SELECT * FROM accounts WHERE id = ?;", (account_id,)).fetchone()
     if row is None:
         raise KeyError(f"找不到模擬帳戶：{account_id}")
-
-    today_tpe = _taipei_date(now)
-    current_pnl_date = str(row["pnl_date"] or "")
-    if current_pnl_date != today_tpe:
-        now_iso = _iso_now(now)
-        # 僅在已有舊日期且跨日時歸零當日已實現損益；若為空日期則補上今日日期
-        new_daily_pnl = 0.0 if current_pnl_date else float(row["daily_realized_pnl"])
-        with conn:
+    today = _taipei_date(now)
+    if str(row["pnl_date"] or "") != today:
+        with _transaction(conn):
             conn.execute(
-                "UPDATE accounts SET daily_realized_pnl = ?, pnl_date = ?, updated_at = ? WHERE id = ?;",
-                (new_daily_pnl, today_tpe, now_iso, account_id),
+                "UPDATE accounts SET daily_realized_pnl = CASE WHEN pnl_date = '' THEN daily_realized_pnl ELSE 0 END, "
+                "pnl_date = ?, updated_at = ? WHERE id = ?;",
+                (today, iso_utc(now), account_id),
             )
-            if account_id == 1:
-                _sync_legacy_account_state(
-                    conn,
-                    initial_cash=float(row["initial_cash"]),
-                    cash_balance=float(row["cash_balance"]),
-                    daily_realized_pnl=new_daily_pnl,
-                    now_iso=now_iso,
-                )
         row = conn.execute("SELECT * FROM accounts WHERE id = ?;", (account_id,)).fetchone()
-        assert row is not None
     return row
 
 
-def _evaluate_risk_with_account(
-    guard: RiskGuard,
-    conn: sqlite3.Connection,
-    order: OrderRequest,
-    *,
-    total_equity: float,
-    current_symbol_value: float,
-    daily_realized_pnl: float,
-    account_id: int = 1,
-    now: datetime | None = None,
-) -> RiskCheckResult:
-    try:
-        return guard.evaluate_order(
-            conn,
-            order,
-            total_equity=total_equity,
-            current_symbol_value=current_symbol_value,
-            daily_realized_pnl=daily_realized_pnl,
-            account_id=account_id,
-            now=now,
-        )
-    except TypeError:
-        return guard.evaluate_order(
-            conn,
-            order,
-            total_equity=total_equity,
-            current_symbol_value=current_symbol_value,
-            daily_realized_pnl=daily_realized_pnl,
-            now=now,
-        )
-
-
-def _record_rejected_order(
-    guard: RiskGuard,
-    conn: sqlite3.Connection,
-    order: OrderRequest,
-    *,
-    status: str,
-    order_type: str,
-    max_loss_estimate: float,
-    reject_reason: str,
-    account_id: int = 1,
-    now: datetime | None = None,
-) -> int:
-    try:
-        return guard.record_order(
-            conn,
-            order,
-            status=status,
-            order_type=order_type,
-            max_loss_estimate=max_loss_estimate,
-            reject_reason=reject_reason,
-            account_id=account_id,
-            now=now,
-        )
-    except TypeError:
-        return guard.record_order(
-            conn,
-            order,
-            status=status,
-            order_type=order_type,
-            max_loss_estimate=max_loss_estimate,
-            reject_reason=reject_reason,
-            now=now,
-        )
-
-
-def get_latest_prices(conn: sqlite3.Connection, *, source: str | None = None) -> dict[str, float]:
-    """讀取每檔標的最新一筆已驗證收盤價（指定 source 時僅讀取該資料源）。"""
-    if source:
-        rows = conn.execute(
-            """
-            SELECT q.symbol, q.close
-            FROM market_quotes q
-            INNER JOIN (
-                SELECT symbol, MAX(quote_time) AS max_time
-                FROM market_quotes
-                WHERE source = ?
-                GROUP BY symbol
-            ) latest
-            ON q.symbol = latest.symbol AND q.quote_time = latest.max_time AND q.source = ?;
-            """,
-            (source, source),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT q.symbol, q.close
-            FROM market_quotes q
-            INNER JOIN (
-                SELECT symbol, MAX(quote_time) AS max_time
-                FROM market_quotes
-                GROUP BY symbol
-            ) latest
-            ON q.symbol = latest.symbol AND q.quote_time = latest.max_time;
-            """
-        ).fetchall()
-    prices = {r["symbol"]: float(r["close"]) for r in rows}
-    # 補齊來自台股全類別下單、尚未寫入 market_quotes 的持倉現價
-    cat_rows = conn.execute(
-        """
-        SELECT symbol, price
-        FROM yahoo_category_quotes
-        WHERE price IS NOT NULL
-        ORDER BY updated_at ASC;
-        """
-    ).fetchall()
-    for r in cat_rows:
-        prices.setdefault(r["symbol"], float(r["price"]))
-    return prices
-
-
-def _split_notice_for_position(
-    conn: sqlite3.Connection,
-    symbol: str,
-    first_bought_date: str | None,
-) -> dict[str, Any] | None:
-    """查詢持倉標的近期除權／分割事件，回傳白話提醒（不自動異動股數）。"""
-    if first_bought_date:
-        row = conn.execute(
-            """
-            SELECT symbol, ex_date, amount, ratio_text
-            FROM corporate_actions
-            WHERE symbol = ? AND action_type = 'SPLIT' AND ex_date >= ?
-            ORDER BY ex_date DESC
-            LIMIT 1;
-            """,
-            (symbol, first_bought_date),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            """
-            SELECT symbol, ex_date, amount, ratio_text
-            FROM corporate_actions
-            WHERE symbol = ? AND action_type = 'SPLIT'
-            ORDER BY ex_date DESC
-            LIMIT 1;
-            """,
-            (symbol,),
-        ).fetchone()
-    if row is None:
-        return None
-    ratio = str(row["ratio_text"] or row["amount"])
-    return {
-        "symbol": str(row["symbol"]),
-        "ex_date": str(row["ex_date"]),
-        "amount": float(row["amount"]),
-        "ratio_text": ratio,
-        "message": f"於 {row['ex_date']} 發生除權／分割（{ratio}），模擬倉位股數不自動調整，請留意均價差異",
-    }
+def _reserved_cash(conn: sqlite3.Connection, account_id: int, *, exclude_order: int = 0) -> float:
+    row = conn.execute(
+        f"SELECT COALESCE(SUM(reserved_cash), 0) AS r FROM orders WHERE {PENDING_BUYS} AND id != ?;",
+        (account_id, exclude_order),
+    ).fetchone()
+    return round(float(row["r"]), 2)
 
 
 def _account_summary_dict(
-    conn: sqlite3.Connection,
-    acct_row: sqlite3.Row,
-    latest_prices: dict[str, float],
+    conn: sqlite3.Connection, acct: sqlite3.Row, latest_prices: dict[str, float]
 ) -> dict[str, Any]:
-    acct_id = int(acct_row["id"])
-    pos_rows = conn.execute(
-        "SELECT symbol, quantity, avg_cost FROM positions WHERE account_id = ? AND quantity > 0;",
-        (acct_id,),
-    ).fetchall()
-    positions_value = 0.0
-    for pr in pos_rows:
-        cur_p = latest_prices.get(pr["symbol"], float(pr["avg_cost"]))
-        positions_value += int(pr["quantity"]) * cur_p
-    positions_value = round(positions_value, 2)
-
-    div_row = conn.execute(
-        "SELECT COALESCE(SUM(total_cash), 0.0) AS total_div FROM dividend_logs WHERE account_id = ?;",
-        (acct_id,),
-    ).fetchone()
-    cumulative_dividends = round(float(div_row["total_div"]) if div_row else 0.0, 2)
-
-    initial_cash = round(float(acct_row["initial_cash"]), 2)
-    cash_balance = round(float(acct_row["cash_balance"]), 2)
-    total_equity = round(cash_balance + positions_value, 2)
-    total_return_with_div_pct = round(
-        ((total_equity - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2
+    acct_id = int(acct["id"])
+    value = sum(
+        int(p["quantity"]) * latest_prices.get(p["symbol"], float(p["avg_cost"]))
+        for p in conn.execute(
+            "SELECT symbol, quantity, avg_cost FROM positions WHERE account_id = ? AND quantity > 0;", (acct_id,)
+        ).fetchall()
     )
-    price_return_pct = round(
-        ((total_equity - cumulative_dividends - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2
+    dividends = float(
+        conn.execute(
+            "SELECT COALESCE(SUM(total_cash), 0) AS d FROM dividend_logs WHERE account_id = ?;", (acct_id,)
+        ).fetchone()["d"]
     )
+    initial, cash = float(acct["initial_cash"]), float(acct["cash_balance"])
+    equity = round(cash + value, 2)
+    reserved = _reserved_cash(conn, acct_id)
     return {
         "id": acct_id,
-        "name": str(acct_row["name"]),
-        "initial_cash": initial_cash,
-        "cash_balance": cash_balance,
-        "positions_value": positions_value,
-        "total_equity": total_equity,
-        "daily_realized_pnl": round(float(acct_row["daily_realized_pnl"]), 2),
-        "pnl_date": str(acct_row["pnl_date"] or ""),
-        "fee_discount": float(acct_row["fee_discount"]),
-        "min_fee_lot": int(acct_row["min_fee_lot"]),
-        "min_fee_odd": int(acct_row["min_fee_odd"]),
-        "cumulative_dividends": cumulative_dividends,
-        "price_return_pct": price_return_pct,
-        "total_return_with_div_pct": total_return_with_div_pct,
-        "created_at": str(acct_row["created_at"]),
-        "updated_at": str(acct_row["updated_at"]),
+        "name": str(acct["name"]),
+        "initial_cash": round(initial, 2),
+        "cash_balance": round(cash, 2),
+        "reserved_cash": reserved,
+        "available_cash": round(cash - reserved, 2),
+        "positions_value": round(value, 2),
+        "total_equity": equity,
+        "daily_realized_pnl": round(float(acct["daily_realized_pnl"]), 2),
+        "fee_discount": float(acct["fee_discount"]),
+        "min_fee_lot": int(acct["min_fee_lot"]),
+        "min_fee_odd": int(acct["min_fee_odd"]),
+        "cumulative_dividends": round(dividends, 2),
+        "price_return_pct": round((equity - dividends - initial) / initial * 100.0, 2),
+        "total_return_with_div_pct": round((equity - initial) / initial * 100.0, 2),
+        "created_at": str(acct["created_at"]),
     }
 
 
-def list_accounts(
-    conn: sqlite3.Connection,
-    *,
-    source: str | None = None,
-    now: datetime | None = None,
-) -> list[dict[str, Any]]:
-    """列出所有模擬交易帳戶與最新資產／報酬摘要。"""
-    rows = conn.execute("SELECT id FROM accounts ORDER BY id ASC;").fetchall()
-    latest_prices = get_latest_prices(conn, source=source)
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        acct = _ensure_account(conn, int(r["id"]), now=now)
-        out.append(_account_summary_dict(conn, acct, latest_prices))
-    return out
+def list_accounts(conn: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    prices = get_latest_prices(conn)
+    ids = [int(r["id"]) for r in conn.execute("SELECT id FROM accounts ORDER BY id;").fetchall()]
+    return [_account_summary_dict(conn, _ensure_account(conn, i, now=now), prices) for i in ids]
 
 
 def create_account(
@@ -326,7 +185,6 @@ def create_account(
     fee_discount: float = 0.28,
     min_fee_lot: int = 20,
     min_fee_odd: int = 1,
-    source: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """新建模擬交易帳戶（支援自訂名稱、初始本金與台股券商手續費設定）。"""
@@ -343,7 +201,7 @@ def create_account(
         raise ValueError("最低手續費不可為負數")
 
     init_cash = round(float(initial_cash), 2)
-    now_iso = _iso_now(now)
+    now_iso = iso_utc(now)
     today_tpe = _taipei_date(now)
     with conn:
         cur = conn.execute(
@@ -357,9 +215,9 @@ def create_account(
         )
         new_id = int(cur.lastrowid)
 
-    record_equity_snapshot(conn, new_id, source=source, now=now)
+    record_equity_snapshot(conn, new_id, now=now)
     acct = _ensure_account(conn, new_id, now=now)
-    return _account_summary_dict(conn, acct, get_latest_prices(conn, source=source))
+    return _account_summary_dict(conn, acct, get_latest_prices(conn))
 
 
 def update_account(
@@ -370,7 +228,6 @@ def update_account(
     fee_discount: float | None = None,
     min_fee_lot: int | None = None,
     min_fee_odd: int | None = None,
-    source: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """更新指定帳戶名稱或台股手續費折扣與最低消費設定。"""
@@ -406,14 +263,14 @@ def update_account(
         params.append(mfo)
 
     if updates:
-        now_iso = _iso_now(now)
+        now_iso = iso_utc(now)
         updates.append("updated_at = ?")
         params.extend([now_iso, account_id])
         with conn:
             conn.execute(f"UPDATE accounts SET {', '.join(updates)} WHERE id = ?;", params)
 
     acct = _ensure_account(conn, account_id, now=now)
-    return _account_summary_dict(conn, acct, get_latest_prices(conn, source=source))
+    return _account_summary_dict(conn, acct, get_latest_prices(conn))
 
 
 def reset_account(
@@ -421,7 +278,6 @@ def reset_account(
     account_id: int,
     *,
     initial_cash: float | None = None,
-    source: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """重設指定帳戶（清空該帳戶持倉、委託、冷靜鎖、股利與快照，回復初始本金）。"""
@@ -433,13 +289,14 @@ def reset_account(
     else:
         new_init = round(float(acct["initial_cash"]), 2)
 
-    now_iso = _iso_now(now)
+    now_iso = iso_utc(now)
     today_tpe = _taipei_date(now)
     with conn:
         conn.execute("DELETE FROM positions WHERE account_id = ?;", (account_id,))
         conn.execute("DELETE FROM orders WHERE account_id = ?;", (account_id,))
         conn.execute("DELETE FROM risk_lockouts WHERE account_id = ?;", (account_id,))
         conn.execute("DELETE FROM dividend_logs WHERE account_id = ?;", (account_id,))
+        conn.execute("DELETE FROM split_logs WHERE account_id = ?;", (account_id,))
         conn.execute("DELETE FROM equity_snapshots WHERE account_id = ?;", (account_id,))
         conn.execute(
             """
@@ -449,578 +306,554 @@ def reset_account(
             """,
             (new_init, new_init, today_tpe, now_iso, account_id),
         )
-        if account_id == 1:
-            _sync_legacy_account_state(
-                conn,
-                initial_cash=new_init,
-                cash_balance=new_init,
-                daily_realized_pnl=0.0,
-                now_iso=now_iso,
-            )
 
-    record_equity_snapshot(conn, account_id, source=source, now=now)
+    record_equity_snapshot(conn, account_id, now=now)
     refreshed = _ensure_account(conn, account_id, now=now)
-    return _account_summary_dict(conn, refreshed, get_latest_prices(conn, source=source))
+    return _account_summary_dict(conn, refreshed, get_latest_prices(conn))
+
+
+def find_impossible_fills(conn: sqlite3.Connection, account_id: int) -> list[dict[str, Any]]:
+    """找出成交價明顯不可能發生在當天真實市場的紀錄（舊版混用隨機模擬行情造成）。"""
+    rows = conn.execute(
+        """
+        SELECT o.id, o.symbol, o.side, o.price, o.filled_at, MIN(q.low) AS low, MAX(q.high) AS high
+        FROM orders o
+        INNER JOIN market_quotes q ON q.symbol = o.symbol AND q.source = ?
+            AND ABS(julianday(q.quote_time) - julianday(o.filled_at)) <= 6
+        WHERE o.account_id = ? AND o.status = 'FILLED' AND o.trade_date IS NULL
+        GROUP BY o.id
+        HAVING o.price > high * 1.21 OR o.price < low * 0.79;
+        """,
+        (PRICE_SOURCE, account_id),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- 投資組合
 
 
 def _format_order_row(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    d["account_id"] = int(d.get("account_id") or 1)
-    d["fee"] = round(float(d.get("fee") or 0.0), 2)
-    d["tax"] = round(float(d.get("tax") or 0.0), 2)
-    d["realized_pnl"] = round(float(d["realized_pnl"]), 2) if d.get("realized_pnl") is not None else None
     d["mindset_tags"] = _decode_tags(d.get("mindset_tags"))
     d["journal_note"] = str(d.get("journal_note") or "")
     return d
+
+
+def _display_name(conn: sqlite3.Connection, symbol: str, names: dict[str, str], books: dict[str, BookQuote]) -> str:
+    if symbol in names:
+        return names[symbol]
+    if symbol in books:
+        return books[symbol].name
+    row = conn.execute(
+        "SELECT symbol_name FROM yahoo_category_quotes WHERE symbol = ? LIMIT 1;", (symbol,)
+    ).fetchone()
+    return str(row["symbol_name"]) if row else symbol
 
 
 def get_portfolio(
     conn: sqlite3.Connection,
     symbol_names: dict[str, str] | None = None,
     *,
-    source: str | None = None,
     account_id: int = 1,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """彙整指定帳戶總資產、現金、含息／價差報酬、持倉浮動損益、除權提醒、冷靜鎖與最近交易紀錄。"""
-    names = symbol_names or {}
     acct = _ensure_account(conn, account_id, now=now)
-    latest_prices = get_latest_prices(conn, source=source)
-    pos_rows = conn.execute(
-        "SELECT * FROM positions WHERE account_id = ? AND quantity > 0 ORDER BY symbol ASC;",
-        (account_id,),
-    ).fetchall()
+    prices, books, names = get_latest_prices(conn), load_live_books(conn), symbol_names or {}
+    summary = _account_summary_dict(conn, acct, prices)
 
     positions: list[dict[str, Any]] = []
-    positions_value = 0.0
-    for row in pos_rows:
-        symbol = row["symbol"]
-        qty = int(row["quantity"])
-        avg_cost = float(row["avg_cost"])
-        current_price = latest_prices.get(symbol, avg_cost)
-        market_value = round(qty * current_price, 2)
-        unrealized_pnl = round((current_price - avg_cost) * qty, 2)
-        unrealized_pct = round(((current_price - avg_cost) / avg_cost * 100.0) if avg_cost > 0 else 0.0, 2)
-        positions_value += market_value
-        display_name = names.get(symbol)
-        if not display_name:
-            name_row = conn.execute(
-                "SELECT symbol_name FROM yahoo_category_quotes WHERE symbol = ? LIMIT 1;",
-                (symbol,),
-            ).fetchone()
-            display_name = str(name_row["symbol_name"]) if name_row else symbol
-
-        first_bought = row["first_bought_date"] if "first_bought_date" in row.keys() else None
-        entry_tags = _decode_tags(row["entry_mindset_tags"] if "entry_mindset_tags" in row.keys() else "")
+    for row in conn.execute(
+        "SELECT * FROM positions WHERE account_id = ? AND quantity > 0 ORDER BY symbol;", (account_id,)
+    ).fetchall():
+        symbol, qty, avg_cost = row["symbol"], int(row["quantity"]), float(row["avg_cost"])
+        price = prices.get(symbol, avg_cost)
+        exit_costs = calculate_tw_trade_costs(
+            symbol, "SELL", qty, price,
+            fee_discount=float(acct["fee_discount"]),
+            min_fee_lot=int(acct["min_fee_lot"]), min_fee_odd=int(acct["min_fee_odd"]),
+        )
+        gross = (price - avg_cost) * qty
+        net = gross - float(exit_costs["total_cost"])  # 現在賣掉真正會落袋的損益
+        cost = avg_cost * qty
         positions.append(
             {
                 "symbol": symbol,
-                "name": display_name,
+                "name": _display_name(conn, symbol, names, books),
                 "quantity": qty,
                 "avg_cost": round(avg_cost, 2),
-                "current_price": round(current_price, 2),
-                "market_value": market_value,
-                "unrealized_pnl": unrealized_pnl,
-                "unrealized_pct": unrealized_pct,
+                "current_price": round(price, 2),
+                "price_known": symbol in prices,
+                "market_value": round(qty * price, 2),
+                "unrealized_pnl": round(gross, 2),
+                "net_unrealized_pnl": round(net, 2),
+                "net_unrealized_pct": round(net / cost * 100.0, 2) if cost > 0 else 0.0,
                 "stop_loss_price": row["stop_loss_price"],
                 "take_profit_price": row["take_profit_price"],
-                "entry_mindset_tags": entry_tags,
-                "first_bought_date": first_bought,
-                "split_notice": _split_notice_for_position(conn, symbol, first_bought),
+                "first_bought_date": row["first_bought_date"],
+                "entry_mindset_tags": _decode_tags(row["entry_mindset_tags"]),
             }
         )
 
-    div_row = conn.execute(
-        "SELECT COALESCE(SUM(total_cash), 0.0) AS total_div FROM dividend_logs WHERE account_id = ?;",
-        (account_id,),
+    lock = conn.execute(
+        "SELECT reason, unlock_at FROM risk_lockouts WHERE account_id = ? AND unlock_at > ? ORDER BY unlock_at DESC LIMIT 1;",
+        (account_id, iso_utc(now)),
     ).fetchone()
-    cumulative_dividends = round(float(div_row["total_div"]) if div_row else 0.0, 2)
-
-    cash_balance = round(float(acct["cash_balance"]), 2)
-    positions_value = round(positions_value, 2)
-    total_equity = round(cash_balance + positions_value, 2)
-    initial_cash = round(float(acct["initial_cash"]), 2)
-    total_return_with_div_pct = round(
-        ((total_equity - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2
-    )
-    price_return_pct = round(
-        ((total_equity - cumulative_dividends - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2
-    )
-
-    now_iso = _iso_now(now)
-    lock_row = conn.execute(
-        """
-        SELECT reason, unlock_at FROM risk_lockouts
-        WHERE account_id = ? AND unlock_at > ?
-        ORDER BY unlock_at DESC
-        LIMIT 1;
-        """,
-        (account_id, now_iso),
-    ).fetchone()
-    risk_row = conn.execute("SELECT * FROM risk_settings WHERE id = 1;").fetchone()
-    order_rows = conn.execute(
-        "SELECT * FROM orders WHERE account_id = ? ORDER BY id DESC LIMIT 30;",
-        (account_id,),
-    ).fetchall()
-
+    risk = conn.execute("SELECT * FROM risk_settings WHERE id = 1;").fetchone()
+    orders = [
+        {**_format_order_row(r), "name": _display_name(conn, r["symbol"], names, books)}
+        for r in conn.execute(
+            "SELECT * FROM orders WHERE account_id = ? ORDER BY (status = 'PENDING') DESC, id DESC LIMIT 50;",
+            (account_id,),
+        ).fetchall()
+    ]
     return {
-        "account_id": int(acct["id"]),
-        "account_name": str(acct["name"]),
+        **{k: v for k, v in summary.items() if k not in ("id", "name")},
+        "account_id": account_id,
+        "account_name": summary["name"],
+        "active_lockout": dict(lock) if lock else None,
+        "risk_settings": dict(risk) if risk else {},
+        "positions": positions,
+        "recent_orders": orders,
+        "suspicious_fills": find_impossible_fills(conn, account_id),
+    }
+
+
+# ---------------------------------------------------------------- 下單
+
+
+@dataclass
+class OrderTicket:
+    """使用者送出的委託。"""
+
+    symbol: str
+    side: str
+    quantity: int
+    price_type: str = "MARKET"
+    limit_price: float | None = None
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
+    confirmed: bool = False
+    mindset_tags: list[str] | str | None = None
+    journal_note: str = ""
+    order_type: str = "MANUAL"
+
+
+@dataclass
+class OrderResult:
+    ok: bool
+    status: str  # PREVIEW / FILLED / PENDING / REJECTED
+    reasons: list[str] = field(default_factory=list)
+    requires_confirmation: bool = False
+    locked_until: str | None = None
+    estimate: dict[str, Any] | None = None
+    order: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _fmt(price: float) -> str:
+    return f"{price:,.2f}".rstrip("0").rstrip(".")
+
+
+def _validate_ticket(ticket: OrderTicket, book: BookQuote | None) -> str | None:
+    if ticket.side not in ("BUY", "SELL"):
+        return "交易方向必須為買進或賣出"
+    if ticket.price_type not in ("MARKET", "LIMIT"):
+        return "委託類型必須為市價或限價"
+    if ticket.quantity <= 0:
+        return "下單數量必須大於 0"
+    if ticket.quantity >= 1000 and ticket.quantity % 1000:
+        return "台股整張與零股是分開的市場，請拆成整張（1000 股的倍數）與零股（1～999 股）兩筆委託"
+    for label, value in (("限價", ticket.limit_price), ("停損價", ticket.stop_loss_price), ("停利價", ticket.take_profit_price)):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            return f"{label}必須是大於 0 的數字"
+    if ticket.price_type == "LIMIT":
+        if ticket.limit_price is None:
+            return "限價單請輸入委託價格"
+        if not is_valid_tick(ticket.symbol, ticket.limit_price):
+            return f"{_fmt(ticket.limit_price)} 元不符合升降單位，此價位每檔為 {tick_size(ticket.symbol, ticket.limit_price)} 元"
+    if book is None:
+        return f"查無 {ticket.symbol} 的證交所報價（可能是興櫃、已下市或代碼錯誤），無法模擬撮合"
+    if book.reference_price is None:
+        return f"{ticket.symbol} 目前沒有可參考的價格，無法下單"
+    return None
+
+
+def _day_limits(symbol: str, book: BookQuote, trade_date: str) -> tuple[float, float] | None:
+    """委託交易日的（跌停, 漲停）；無漲跌幅限制的商品回傳 None。"""
+    if book.limit_up is None or book.limit_down is None:
+        return None
+    if trade_date <= book.trade_date:
+        return book.limit_down, book.limit_up
+    return price_limit_range(symbol, book.reference_price or 0.0)
+
+
+def _estimate(ticket: OrderTicket, book: BookQuote, *, matching: bool, trade_date: str, acct: sqlite3.Row) -> dict[str, Any]:
+    """估算成交價、費稅與最壞情況虧損。"""
+    reference = float(book.reference_price or 0.0)
+    levels = book.asks if ticket.side == "BUY" else book.bids
+    fill_price, available = walk_book(levels, ticket.quantity, side=ticket.side, limit_price=ticket.limit_price)
+    immediate = matching and fill_price is not None
+    est_price = fill_price if immediate else (ticket.limit_price or reference)
+    limits = _day_limits(ticket.symbol, book, trade_date)
+
+    # 掛單圈存：限價用委託價，市價用漲停價（和真實券商一樣以最壞情況保留）
+    reserve_price = ticket.limit_price or (limits[1] if limits else reference * 1.1)
+    fee_args = {
         "fee_discount": float(acct["fee_discount"]),
         "min_fee_lot": int(acct["min_fee_lot"]),
         "min_fee_odd": int(acct["min_fee_odd"]),
-        "initial_cash": initial_cash,
-        "cash_balance": cash_balance,
-        "positions_value": positions_value,
-        "total_equity": total_equity,
-        "cumulative_dividends": cumulative_dividends,
-        "price_return_pct": price_return_pct,
-        "total_return_with_div_pct": total_return_with_div_pct,
-        "total_return_pct": total_return_with_div_pct,
-        "daily_realized_pnl": round(float(acct["daily_realized_pnl"]), 2),
-        "active_lockout": dict(lock_row) if lock_row else None,
-        "risk_settings": dict(risk_row) if risk_row else {},
-        "positions": positions,
-        "recent_orders": [_format_order_row(r) for r in order_rows],
     }
-
-
-def _account_metrics_for_symbol(
-    conn: sqlite3.Connection,
-    symbol: str,
-    *,
-    source: str | None = None,
-    account_id: int = 1,
-    now: datetime | None = None,
-) -> tuple[float, float, float, float]:
-    """取得總資產、可用現金、該標的目前市值、當日已實現損益。"""
-    portfolio = get_portfolio(conn, source=source, account_id=account_id, now=now)
-    symbol_value = 0.0
-    for p in portfolio["positions"]:
-        if p["symbol"] == symbol:
-            symbol_value = float(p["market_value"])
-            break
-    return (
-        float(portfolio["total_equity"]),
-        float(portfolio["cash_balance"]),
-        symbol_value,
-        float(portfolio["daily_realized_pnl"]),
+    costs = calculate_tw_trade_costs(ticket.symbol, ticket.side, ticket.quantity, est_price, **fee_args)
+    reserve = calculate_tw_trade_costs(ticket.symbol, "BUY", ticket.quantity, est_price if immediate else reserve_price, **fee_args)
+    loss = (
+        estimate_roundtrip_max_loss(ticket.symbol, ticket.quantity, est_price, ticket.stop_loss_price, **fee_args)
+        if ticket.side == "BUY" else None
     )
-
-
-def _build_cost_breakdown(
-    symbol: str,
-    side: str,
-    quantity: int,
-    market_price: float,
-    stop_loss_price: float | None,
-    acct: sqlite3.Row,
-) -> dict[str, Any]:
-    fee_discount = float(acct["fee_discount"])
-    min_fee_lot = int(acct["min_fee_lot"])
-    min_fee_odd = int(acct["min_fee_odd"])
-    costs = calculate_tw_trade_costs(
-        symbol,
-        side,
-        quantity,
-        market_price,
-        fee_discount=fee_discount,
-        min_fee_lot=min_fee_lot,
-        min_fee_odd=min_fee_odd,
-    )
-    if side == "BUY" and quantity > 0 and market_price > 0:
-        loss = estimate_roundtrip_max_loss(
-            symbol,
-            quantity,
-            market_price,
-            stop_loss_price,
-            fee_discount=fee_discount,
-            min_fee_lot=min_fee_lot,
-            min_fee_odd=min_fee_odd,
-        )
-    else:
-        loss = {"price_loss": 0.0, "buy_fee": 0.0, "est_sell_fee": 0.0, "est_sell_tax": 0.0, "net_max_loss": 0.0}
-
     return {
-        "market_price": round(market_price, 4),
+        "immediate": immediate,
+        "est_price": est_price,
+        "reference_price": reference,
+        "quote_time": book.trade_time,
+        "best_ask": book.asks[0][0] if book.asks else None,
+        "best_bid": book.bids[0][0] if book.bids else None,
+        "book_shares": available,
+        "limit_down": limits[0] if limits else None,
+        "limit_up": limits[1] if limits else None,
+        "trade_date": trade_date,
         "notional": costs["notional"],
-        "is_odd_lot": bool(costs["is_odd_lot"]),
-        "fee": float(costs["fee"]),
-        "tax": float(costs["tax"]),
-        "tax_rate": float(costs["tax_rate"]),
-        "total_cost": float(costs["total_cost"]),
-        "net_cash_delta": float(costs["net_cash_delta"]),
-        "price_loss": float(loss["price_loss"]),
-        "buy_fee": float(loss["buy_fee"]),
-        "est_sell_fee": float(loss["est_sell_fee"]),
-        "est_sell_tax": float(loss["est_sell_tax"]),
-        "net_max_loss_estimate": float(loss["net_max_loss"]),
-        "fee_discount": fee_discount,
-        "min_fee_lot": min_fee_lot,
-        "min_fee_odd": min_fee_odd,
+        "fee": costs["fee"],
+        "tax": costs["tax"],
+        "tax_rate": costs["tax_rate"],
+        "net_cash_delta": costs["net_cash_delta"],
+        "cash_needed": round(float(reserve["notional"]) + float(reserve["fee"]), 2) if ticket.side == "BUY" else 0.0,
+        "max_loss": loss["net_max_loss"] if loss else 0.0,
+        "max_loss_detail": loss,
     }
 
 
-def _resolve_market_price(
+def submit_order(
     conn: sqlite3.Connection,
-    symbol: str,
+    ticket: OrderTicket,
     *,
-    source: str | None = None,
-) -> float | None:
-    prices = get_latest_prices(conn, source=source)
-    p = prices.get(symbol)
-    if p is None or not math.isfinite(p) or p <= 0:
-        return None
-    return round(float(p), 4)
-
-
-def preview_order_with_costs(
-    conn: sqlite3.Connection,
-    order: OrderRequest,
-    *,
-    source: str | None = None,
+    book: BookQuote | None,
+    calendar: TradingCalendar,
     account_id: int = 1,
+    preview: bool = False,
     now: datetime | None = None,
-) -> tuple[RiskCheckResult, dict[str, Any] | None]:
-    """下單前預覽（含台股費稅與純市價防作弊）：回傳風控檢核結果與 cost_breakdown。"""
+) -> OrderResult:
+    """檢查並送出委託。盤中且五檔可成交 → 立即成交；否則掛單。preview=True 只試算、不寫入。"""
     acct = _ensure_account(conn, account_id, now=now)
-    side = (order.side or "").upper()
-    if side not in ("BUY", "SELL"):
-        return (RiskCheckResult(allowed=False, reasons=["交易方向必須為 BUY（買進）或 SELL（賣出）"]), None)
-    if order.quantity <= 0:
-        return (RiskCheckResult(allowed=False, reasons=["下單數量必須大於 0"]), None)
+    problem = _validate_ticket(ticket, book)
+    if problem or book is None:
+        return OrderResult(False, "REJECTED", [problem or "查無報價"])
 
-    market_price = _resolve_market_price(conn, order.symbol, source=source)
-    if market_price is None:
-        return (
-            RiskCheckResult(allowed=False, reasons=[f"查無 {order.symbol} 的最新市價報價，無法以市價撮合"]),
-            None,
+    session = calendar.session(now)
+    trade_date = str(session["trade_date"])
+    matching = session["state"] == "OPEN" and book.trade_date == session["today"]
+    est = _estimate(ticket, book, matching=matching, trade_date=trade_date, acct=acct)
+
+    def reject(*reasons: str) -> OrderResult:
+        return OrderResult(False, "REJECTED", list(reasons), estimate=est)
+
+    if ticket.limit_price is not None and est["limit_up"] is not None:
+        if not est["limit_down"] <= ticket.limit_price <= est["limit_up"]:
+            return reject(f"限價必須介於跌停 {_fmt(est['limit_down'])} 與漲停 {_fmt(est['limit_up'])} 元之間")
+
+    notes: list[str] = []
+    if ticket.side == "BUY":
+        if ticket.stop_loss_price is not None and ticket.stop_loss_price >= est["est_price"]:
+            return reject(f"停損價必須低於預估買進價 {_fmt(est['est_price'])} 元")
+        if ticket.take_profit_price is not None and ticket.take_profit_price <= est["est_price"]:
+            return reject(f"停利價必須高於預估買進價 {_fmt(est['est_price'])} 元")
+        available = float(acct["cash_balance"]) - _reserved_cash(conn, account_id)
+        if est["cash_needed"] > available:
+            hint = "" if est["immediate"] or ticket.limit_price else "；市價掛單以漲停價圈存，可改用限價單降低圈存金額"
+            return reject(f"可用現金不足：需要 {est['cash_needed']:,.0f} 元，可用 {available:,.0f} 元{hint}")
+    else:
+        pos = conn.execute(
+            "SELECT quantity FROM positions WHERE account_id = ? AND symbol = ?;", (account_id, ticket.symbol)
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COALESCE(SUM(quantity), 0) AS q FROM orders WHERE account_id = ? AND symbol = ? AND side = 'SELL' AND status = 'PENDING';",
+            (account_id, ticket.symbol),
+        ).fetchone()["q"]
+        held = int(pos["quantity"]) if pos else 0
+        if ticket.quantity > held - int(pending):
+            tail = f"（另有 {pending} 股已掛賣單）" if pending else ""
+            return reject(f"可賣股數不足：持有 {held} 股{tail}")
+        bought_today = sum(
+            int(r["quantity"]) for r in conn.execute(
+                "SELECT quantity, filled_at FROM orders WHERE account_id = ? AND symbol = ? AND side = 'BUY' AND status = 'FILLED';",
+                (account_id, ticket.symbol),
+            ).fetchall() if taipei_date_of(r["filled_at"]) == trade_date
         )
+        if ticket.quantity > held - bought_today:
+            notes.append("這筆包含今天才買進的股票，屬於當日沖銷；真實帳戶須先開通當沖資格，零股則不能當沖")
 
-    cost_breakdown = _build_cost_breakdown(order.symbol, side, order.quantity, market_price, order.stop_loss_price, acct)
-    total_equity, cash_balance, symbol_value, daily_pnl = _account_metrics_for_symbol(
-        conn, order.symbol, source=source, account_id=account_id, now=now
+    portfolio = get_portfolio(conn, account_id=account_id, now=now)
+    exposure = sum(p["market_value"] for p in portfolio["positions"] if p["symbol"] == ticket.symbol)
+    exposure += sum(
+        float(o["reserved_cash"]) for o in portfolio["recent_orders"]
+        if o["symbol"] == ticket.symbol and o["status"] == "PENDING" and o["side"] == "BUY"
     )
-
-    if side == "BUY":
-        needed_cash = round(cost_breakdown["notional"] + cost_breakdown["fee"], 2)
-        if needed_cash > cash_balance:
-            return (
-                RiskCheckResult(
-                    allowed=False,
-                    reasons=[
-                        f"可用模擬現金不足（含手續費共需 {needed_cash:,.0f} 元，僅剩 {cash_balance:,.0f} 元）"
-                    ],
-                ),
-                cost_breakdown,
-            )
-
-    preview_req = OrderRequest(
-        symbol=order.symbol,
-        side=side,
-        quantity=order.quantity,
-        price=market_price,
-        stop_loss_price=order.stop_loss_price,
-        confirmed_by_user=False,
-    )
-    check = _evaluate_risk_with_account(
-        RiskGuard(),
-        conn,
-        preview_req,
-        total_equity=total_equity,
-        current_symbol_value=symbol_value,
-        daily_realized_pnl=daily_pnl,
-        account_id=account_id,
-        now=now,
-    )
-    return check, cost_breakdown
-
-
-def preview_order(
-    conn: sqlite3.Connection,
-    order: OrderRequest,
-    *,
-    source: str | None = None,
-    account_id: int = 1,
-    now: datetime | None = None,
-) -> RiskCheckResult:
-    """下單前預覽（相容舊介面）：回傳 RiskCheckResult。"""
-    check, _ = preview_order_with_costs(conn, order, source=source, account_id=account_id, now=now)
-    return check
-
-
-def execute_order(
-    conn: sqlite3.Connection,
-    order: OrderRequest,
-    *,
-    order_type: str = "MANUAL",
-    take_profit_price: float | None = None,
-    source: str | None = None,
-    account_id: int = 1,
-    mindset_tags: list[str] | str | None = None,
-    journal_note: str = "",
-    now: datetime | None = None,
-) -> tuple[bool, RiskCheckResult, dict[str, Any] | None]:
-    """執行模擬下單（純市價防作弊 + 台股手續費／證交稅 + 多帳戶隔離 + 心態復盤紀錄）。"""
-    guard = RiskGuard()
-    acct = _ensure_account(conn, account_id, now=now)
-    side = (order.side or "").upper()
-    if side not in ("BUY", "SELL"):
-        return (False, RiskCheckResult(allowed=False, reasons=["交易方向必須為 BUY（買進）或 SELL（賣出）"]), None)
-    if order.quantity <= 0:
-        return (False, RiskCheckResult(allowed=False, reasons=["下單數量必須大於 0"]), None)
-
-    market_price = _resolve_market_price(conn, order.symbol, source=source)
-    if market_price is None:
-        return (
-            False,
-            RiskCheckResult(allowed=False, reasons=[f"查無 {order.symbol} 的最新市價報價，無法以市價撮合"]),
-            None,
-        )
-
-    if side == "BUY" and take_profit_price is not None and (
-        not math.isfinite(take_profit_price) or take_profit_price <= market_price
-    ):
-        return (False, RiskCheckResult(allowed=False, reasons=["停利目標價必須高於最新市價"]), None)
-
-    market_order = OrderRequest(
-        symbol=order.symbol,
-        side=side,
-        quantity=order.quantity,
-        price=market_price,
-        stop_loss_price=order.stop_loss_price,
-        confirmed_by_user=order.confirmed_by_user,
-    )
-    cost_breakdown = _build_cost_breakdown(
-        order.symbol, side, order.quantity, market_price, order.stop_loss_price, acct
-    )
-
-    total_equity, cash_balance, symbol_value, daily_pnl = _account_metrics_for_symbol(
-        conn, order.symbol, source=source, account_id=account_id, now=now
-    )
-    check = _evaluate_risk_with_account(
-        guard,
-        conn,
-        market_order,
-        total_equity=total_equity,
-        current_symbol_value=symbol_value,
-        daily_realized_pnl=daily_pnl,
-        account_id=account_id,
-        now=now,
+    request = OrderRequest(ticket.symbol, ticket.side, ticket.quantity, est["est_price"], ticket.stop_loss_price, True)
+    check: RiskCheckResult = RiskGuard().evaluate_order(
+        conn, request,
+        total_equity=portfolio["total_equity"], current_symbol_value=exposure,
+        daily_realized_pnl=portfolio["daily_realized_pnl"], account_id=account_id, now=now, dry_run=preview,
     )
     if not check.allowed:
-        if check.locked_until:
-            _record_rejected_order(
-                guard,
-                conn,
-                market_order,
-                status="LOCKED",
-                order_type=order_type,
-                max_loss_estimate=check.max_loss_estimate,
-                reject_reason="；".join(check.reasons),
-                account_id=account_id,
-                now=now,
-            )
-        elif not check.requires_confirmation:
-            _record_rejected_order(
-                guard,
-                conn,
-                market_order,
-                status="REJECTED",
-                order_type=order_type,
-                max_loss_estimate=check.max_loss_estimate,
-                reject_reason="；".join(check.reasons),
-                account_id=account_id,
-                now=now,
-            )
-        return (False, check, None)
+        if not preview:
+            _insert_order(conn, account_id, ticket, est, status="LOCKED" if check.locked_until else "REJECTED",
+                          reason="；".join(check.reasons), now=now)
+        return OrderResult(False, "REJECTED", check.reasons, locked_until=check.locked_until, estimate=est)
+    notes = check.reasons + notes
 
-    now_iso = _iso_now(now)
-    today_tpe = _taipei_date(now)
-    notional = float(cost_breakdown["notional"])
-    fee = float(cost_breakdown["fee"])
-    tax = float(cost_breakdown["tax"])
-    norm_tags = normalize_mindset_tags(mindset_tags)
-    clean_note = (journal_note or "").strip()[:500]
-    realized_pnl: float | None = None
-    saved_tags_list: list[str] = list(norm_tags)
+    if est["immediate"]:
+        notes.append(f"目前盤中，將依證交所五檔以約 {_fmt(est['est_price'])} 元立即成交")
+    elif matching:
+        notes.append(
+            "限價尚未碰到對手價，會先掛單等待，今天收盤前沒成交就自動失效" if ticket.limit_price
+            else f"五檔合計只有 {est['book_shares']:,} 股可成交，數量不足會先掛單等待；建議減少股數"
+        )
+    elif session["state"] == "AUCTION":
+        notes.append("目前是收盤集合競價，委託會在 13:30 以收盤價撮合")
+    else:
+        notes.append(f"目前{session['label']}，委託會預約到 {trade_date} 開盤後撮合，實際成交價以當時五檔為準")
+    if est["immediate"] and ticket.quantity < 1000:
+        notes.append("零股以整股五檔近似撮合，真實盤中零股價格可能略有差異")
+    if not ticket.confirmed or preview:
+        return OrderResult(False, "PREVIEW", notes, requires_confirmation=True, estimate=est)
 
-    with conn:
-        fresh_acct = conn.execute("SELECT * FROM accounts WHERE id = ?;", (account_id,)).fetchone()
-        if fresh_acct is None:
-            raise KeyError(f"找不到模擬帳戶：{account_id}")
-        cash_balance = round(float(fresh_acct["cash_balance"]), 2)
-        daily_pnl = round(float(fresh_acct["daily_realized_pnl"]), 2)
-        init_cash = round(float(fresh_acct["initial_cash"]), 2)
+    with _transaction(conn):
+        order_id = _insert_order(conn, account_id, ticket, est, status="PENDING", now=now)
+        if est["immediate"]:
+            failure = _fill_order(conn, order_id, float(est["est_price"]), now=now)
+            if failure:
+                raise RuntimeError(failure)
+    if est["immediate"]:
+        record_equity_snapshot(conn, account_id, now=now)
+    order = _format_order_row(conn.execute("SELECT * FROM orders WHERE id = ?;", (order_id,)).fetchone())
+    return OrderResult(True, order["status"], notes, estimate=est, order=order)
 
-        pos = conn.execute(
-            "SELECT * FROM positions WHERE account_id = ? AND symbol = ?;",
-            (account_id, order.symbol),
-        ).fetchone()
 
-        if side == "BUY":
-            needed_cash = round(notional + fee, 2)
-            if needed_cash > cash_balance:
-                return (
-                    False,
-                    RiskCheckResult(
-                        allowed=False,
-                        reasons=[f"可用模擬現金不足（含手續費尚缺 {needed_cash - cash_balance:,.0f} 元）"],
-                    ),
-                    None,
-                )
-            new_cash = round(cash_balance - needed_cash, 2)
-            old_qty = int(pos["quantity"]) if pos else 0
-            old_cost = float(pos["avg_cost"]) if pos else 0.0
-            new_qty = old_qty + order.quantity
-            # 買進手續費併入平均持股成本，與台股券商損益表一致
-            new_avg = round(((old_qty * old_cost) + notional + fee) / new_qty, 4)
-            sl_price = (
-                order.stop_loss_price
-                if order.stop_loss_price is not None
-                else (pos["stop_loss_price"] if pos else None)
-            )
-            tp_price = (
-                take_profit_price
-                if take_profit_price is not None
-                else (pos["take_profit_price"] if pos else None)
-            )
-            existing_tags = _decode_tags(pos["entry_mindset_tags"]) if pos else []
-            merged_pos_tags = normalize_mindset_tags(existing_tags + norm_tags) if norm_tags else existing_tags
-            first_bought = (pos["first_bought_date"] if pos and pos["first_bought_date"] else today_tpe)
-
-            conn.execute(
-                """
-                INSERT INTO positions
-                    (account_id, symbol, quantity, avg_cost, stop_loss_price, take_profit_price,
-                     entry_mindset_tags, first_bought_date, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(account_id, symbol) DO UPDATE SET
-                    quantity = excluded.quantity,
-                    avg_cost = excluded.avg_cost,
-                    stop_loss_price = excluded.stop_loss_price,
-                    take_profit_price = excluded.take_profit_price,
-                    entry_mindset_tags = excluded.entry_mindset_tags,
-                    first_bought_date = COALESCE(positions.first_bought_date, excluded.first_bought_date),
-                    updated_at = excluded.updated_at;
-                """,
-                (
-                    account_id,
-                    order.symbol,
-                    new_qty,
-                    new_avg,
-                    sl_price,
-                    tp_price,
-                    ",".join(merged_pos_tags),
-                    first_bought,
-                    now_iso,
-                ),
-            )
-            conn.execute(
-                "UPDATE accounts SET cash_balance = ?, pnl_date = ?, updated_at = ? WHERE id = ?;",
-                (new_cash, today_tpe, now_iso, account_id),
-            )
-            if account_id == 1:
-                _sync_legacy_account_state(
-                    conn,
-                    initial_cash=init_cash,
-                    cash_balance=new_cash,
-                    daily_realized_pnl=daily_pnl,
-                    now_iso=now_iso,
-                )
-        else:
-            if pos is None or int(pos["quantity"]) < order.quantity:
-                held = int(pos["quantity"]) if pos else 0
-                return (
-                    False,
-                    RiskCheckResult(allowed=False, reasons=[f"目前僅持有 {held} 股，不足賣出 {order.quantity} 股"]),
-                    None,
-                )
-            avg_cost = float(pos["avg_cost"])
-            # 賣出已實現淨損益：avg_cost 已含買進手續費，再扣賣出手續費與證交稅
-            realized_pnl = round((market_price - avg_cost) * order.quantity - fee - tax, 2)
-            new_cash = round(cash_balance + notional - fee - tax, 2)
-            new_daily_pnl = round(daily_pnl + realized_pnl, 2)
-            # 賣出若未填心態標籤，自動繼承進場標籤便於心態勝率復盤統計
-            if not saved_tags_list:
-                saved_tags_list = _decode_tags(pos["entry_mindset_tags"])
-
-            remaining = int(pos["quantity"]) - order.quantity
-            if remaining == 0:
-                conn.execute(
-                    "DELETE FROM positions WHERE account_id = ? AND symbol = ?;",
-                    (account_id, order.symbol),
-                )
-            else:
-                conn.execute(
-                    "UPDATE positions SET quantity = ?, updated_at = ? WHERE account_id = ? AND symbol = ?;",
-                    (remaining, now_iso, account_id, order.symbol),
-                )
-            conn.execute(
-                """
-                UPDATE accounts
-                SET cash_balance = ?, daily_realized_pnl = ?, pnl_date = ?, updated_at = ?
-                WHERE id = ?;
-                """,
-                (new_cash, new_daily_pnl, today_tpe, now_iso, account_id),
-            )
-            if account_id == 1:
-                _sync_legacy_account_state(
-                    conn,
-                    initial_cash=init_cash,
-                    cash_balance=new_cash,
-                    daily_realized_pnl=new_daily_pnl,
-                    now_iso=now_iso,
-                )
-
+def _insert_order(
+    conn: sqlite3.Connection, account_id: int, ticket: OrderTicket, est: dict[str, Any], *,
+    status: str, reason: str | None = None, now: datetime | None = None,
+) -> int:
+    with _transaction(conn):
+        cash_needed = est["cash_needed"] if status == "PENDING" else 0.0
+        if status == "PENDING" and ticket.side == "BUY":
+            # 取得寫入鎖後再確認一次餘額，避免兩筆同時送出的委託都通過檢查
+            cash = float(conn.execute("SELECT cash_balance FROM accounts WHERE id = ?;", (account_id,)).fetchone()[0])
+            if cash_needed > cash - _reserved_cash(conn, account_id):
+                raise ValueError("可用現金不足（剛有其他委託先占用），請重新試算")
         cur = conn.execute(
             """
-            INSERT INTO orders
-                (account_id, symbol, side, order_type, quantity, price, fee, tax, realized_pnl,
-                 max_loss_estimate, confirmed_by_user, status, reject_reason,
-                 mindset_tags, journal_note, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'FILLED', NULL, ?, ?, ?);
+            INSERT INTO orders (account_id, symbol, side, order_type, price_type, limit_price, quantity,
+                                max_loss_estimate, confirmed_by_user, status, reject_reason, reserved_cash,
+                                stop_loss_price, take_profit_price, trade_date, mindset_tags, journal_note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
-                account_id,
-                order.symbol,
-                side,
-                order_type,
-                order.quantity,
-                market_price,
-                fee,
-                tax,
-                realized_pnl,
-                check.max_loss_estimate,
-                ",".join(saved_tags_list),
-                clean_note,
-                now_iso,
+                account_id, ticket.symbol, ticket.side, ticket.order_type, ticket.price_type, ticket.limit_price,
+                ticket.quantity, est["max_loss"], status, reason, cash_needed, ticket.stop_loss_price,
+                ticket.take_profit_price, est["trade_date"], _encode_tags(ticket.mindset_tags),
+                (ticket.journal_note or "").strip()[:500], iso_utc(now),
             ),
         )
-        order_id = int(cur.lastrowid)
+    return int(cur.lastrowid)
 
-    record_equity_snapshot(conn, account_id, source=source, now=now)
 
-    return (
-        True,
-        check,
-        {
-            "order_id": order_id,
-            "account_id": account_id,
-            "symbol": order.symbol,
-            "side": side,
-            "order_type": order_type,
-            "quantity": order.quantity,
-            "price": market_price,
-            "market_price": market_price,
-            "fee": fee,
-            "tax": tax,
-            "realized_pnl": realized_pnl,
-            "mindset_tags": saved_tags_list,
-            "journal_note": clean_note,
-            "cost_breakdown": cost_breakdown,
-        },
+def _close_order(conn: sqlite3.Connection, order_id: int, status: str, reason: str) -> None:
+    conn.execute(
+        "UPDATE orders SET status = ?, reject_reason = ?, reserved_cash = 0 WHERE id = ? AND status = 'PENDING';",
+        (status, reason, order_id),
     )
+
+
+def _fill_order(conn: sqlite3.Connection, order_id: int, price: float, *, now: datetime | None = None) -> str | None:
+    """把 PENDING 委託成交（呼叫端必須已開啟交易）。無法成交時改為 REJECTED 並回傳原因。"""
+    order = conn.execute("SELECT * FROM orders WHERE id = ? AND status = 'PENDING';", (order_id,)).fetchone()
+    if order is None:
+        return "委託已不在掛單狀態"
+    account_id, symbol, side, qty = int(order["account_id"]), order["symbol"], order["side"], int(order["quantity"])
+    acct = _ensure_account(conn, account_id, now=now)
+    pos = conn.execute("SELECT * FROM positions WHERE account_id = ? AND symbol = ?;", (account_id, symbol)).fetchone()
+    costs = calculate_tw_trade_costs(
+        symbol, side, qty, price,
+        fee_discount=float(acct["fee_discount"]), min_fee_lot=int(acct["min_fee_lot"]), min_fee_odd=int(acct["min_fee_odd"]),
+    )
+    notional, fee, tax = float(costs["notional"]), float(costs["fee"]), float(costs["tax"])
+    cash, stamp, tags = float(acct["cash_balance"]), iso_utc(now), _decode_tags(order["mindset_tags"])
+    realized: float | None = None
+
+    if side == "BUY":
+        if notional + fee > cash - _reserved_cash(conn, account_id, exclude_order=order_id) + 0.005:
+            _close_order(conn, order_id, "REJECTED", "成交時可用現金不足")
+            return "成交時可用現金不足"
+        old_qty, old_cost = (int(pos["quantity"]), float(pos["avg_cost"])) if pos else (0, 0.0)
+        new_qty = old_qty + qty
+        merged = _encode_tags((_decode_tags(pos["entry_mindset_tags"]) if pos else []) + tags)
+        conn.execute(
+            """
+            INSERT INTO positions (account_id, symbol, quantity, avg_cost, stop_loss_price, take_profit_price,
+                                   entry_mindset_tags, first_bought_date, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, symbol) DO UPDATE SET
+                quantity = excluded.quantity, avg_cost = excluded.avg_cost,
+                stop_loss_price = COALESCE(excluded.stop_loss_price, positions.stop_loss_price),
+                take_profit_price = COALESCE(excluded.take_profit_price, positions.take_profit_price),
+                entry_mindset_tags = excluded.entry_mindset_tags, updated_at = excluded.updated_at;
+            """,
+            (account_id, symbol, new_qty, round((old_qty * old_cost + notional + fee) / new_qty, 6),
+             order["stop_loss_price"], order["take_profit_price"], merged, _taipei_date(now), stamp),
+        )
+        cash_after = cash - notional - fee
+    else:
+        held = int(pos["quantity"]) if pos else 0
+        if held < qty:
+            _close_order(conn, order_id, "REJECTED", f"成交時持股不足（剩 {held} 股）")
+            return "成交時持股不足"
+        realized = round((price - float(pos["avg_cost"])) * qty - fee - tax, 2)
+        cash_after = cash + notional - fee - tax
+        tags = tags or _decode_tags(pos["entry_mindset_tags"])
+        if held == qty:
+            conn.execute("DELETE FROM positions WHERE account_id = ? AND symbol = ?;", (account_id, symbol))
+        else:
+            conn.execute(
+                "UPDATE positions SET quantity = ?, updated_at = ? WHERE account_id = ? AND symbol = ?;",
+                (held - qty, stamp, account_id, symbol),
+            )
+    conn.execute(
+        "UPDATE accounts SET cash_balance = ?, daily_realized_pnl = daily_realized_pnl + ?, updated_at = ? WHERE id = ?;",
+        (round(cash_after, 2), realized or 0.0, stamp, account_id),
+    )
+    conn.execute(
+        """UPDATE orders SET status = 'FILLED', price = ?, fee = ?, tax = ?, realized_pnl = ?, reserved_cash = 0,
+                  mindset_tags = ?, filled_at = ? WHERE id = ?;""",
+        (price, fee, tax, realized, ",".join(tags), stamp, order_id),
+    )
+    return None
+
+
+def cancel_order(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
+    with _transaction(conn):
+        row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"找不到委託：{order_id}")
+        if row["status"] != "PENDING":
+            raise ValueError("只有尚未成交的掛單可以取消")
+        _close_order(conn, order_id, "CANCELLED", "使用者取消")
+    return _format_order_row(conn.execute("SELECT * FROM orders WHERE id = ?;", (order_id,)).fetchone())
+
+
+def update_position_exits(
+    conn: sqlite3.Connection, account_id: int, symbol: str,
+    *, stop_loss_price: float | None, take_profit_price: float | None, now: datetime | None = None,
+) -> None:
+    """修改持股的停損／停利價；傳 None 代表取消該條件。"""
+    price = get_latest_prices(conn).get(symbol)
+    for value in (stop_loss_price, take_profit_price):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError("停損與停利價必須是大於 0 的數字")
+    if price is not None:
+        if stop_loss_price is not None and stop_loss_price >= price:
+            raise ValueError(f"停損價必須低於現價 {_fmt(price)} 元，否則會立刻賣出")
+        if take_profit_price is not None and take_profit_price <= price:
+            raise ValueError(f"停利價必須高於現價 {_fmt(price)} 元，否則會立刻賣出")
+    with _transaction(conn):
+        cur = conn.execute(
+            "UPDATE positions SET stop_loss_price = ?, take_profit_price = ?, updated_at = ? WHERE account_id = ? AND symbol = ?;",
+            (stop_loss_price, take_profit_price, iso_utc(now), account_id, symbol),
+        )
+        if cur.rowcount == 0:
+            raise KeyError(f"沒有持有 {symbol}")
+
+
+def process_market(
+    conn: sqlite3.Connection,
+    books: dict[str, BookQuote],
+    calendar: TradingCalendar,
+    *,
+    blocked: dict[str, str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """背景撮合：成交掛單、觸發停損停利、讓過期委託失效。
+
+    blocked 是疑似剛除權／分割、價格基準尚未對齊的標的，這些標的一律暫停撮合。
+    """
+    blocked = blocked or {}
+    session, clock = calendar.session(now), to_taipei(now).time()
+    today, is_open = str(session["today"]), session["state"] == "OPEN"
+    closing_pass = session["state"] == "CLOSED" and CLOSE_TIME <= clock <= CLOSING_PASS_END
+    filled: list[int] = []
+
+    for row in conn.execute("SELECT * FROM orders WHERE status = 'PENDING' ORDER BY id;").fetchall():
+        book = books.get(row["symbol"])
+        usable = book is not None and book.trade_date == today and row["trade_date"] == today and row["symbol"] not in blocked
+        price: float | None = None
+        if usable and book.limit_up is not None and row["limit_price"] is not None:
+            if not book.limit_down <= row["limit_price"] <= book.limit_up:
+                with _transaction(conn):
+                    _close_order(conn, row["id"], "REJECTED", "限價超出當日漲跌停範圍")
+                continue
+        if usable and is_open:
+            levels = book.asks if row["side"] == "BUY" else book.bids
+            price, _ = walk_book(levels, int(row["quantity"]), side=row["side"], limit_price=row["limit_price"])
+        elif usable and closing_pass and book.price is not None and row["quantity"] <= book.volume and to_taipei(
+            datetime.fromisoformat(book.trade_time.replace("Z", "+00:00"))
+        ).time() >= CLOSE_TIME:
+            limit = row["limit_price"]
+            if limit is None or (book.price <= limit if row["side"] == "BUY" else book.price >= limit):
+                price = book.price
+        if price is not None:
+            with _transaction(conn):
+                if _fill_order(conn, row["id"], price, now=now) is None:
+                    filled.append(int(row["id"]))
+            continue
+        ended = row["trade_date"] < today or (row["trade_date"] == today and clock > CLOSING_PASS_END)
+        if ended:
+            with _transaction(conn):
+                _close_order(conn, row["id"], "EXPIRED", "交易時段內未成交，委託自動失效（撮合需要程式保持開啟）")
+
+    triggered: list[int] = []
+    if is_open:
+        for pos in conn.execute("SELECT * FROM positions WHERE quantity > 0;").fetchall():
+            book = books.get(pos["symbol"])
+            if book is None or book.trade_date != today or book.price is None or pos["symbol"] in blocked:
+                continue
+            stop, target = pos["stop_loss_price"], pos["take_profit_price"]
+            kind = "STOP_LOSS" if stop is not None and book.price <= stop else (
+                "TAKE_PROFIT" if target is not None and book.price >= target else None
+            )
+            if kind is None:
+                continue
+            qty = int(pos["quantity"])
+            price, available = walk_book(book.bids, qty, side="SELL")
+            if price is None:  # 買盤不足：先賣吃得下的股數，剩下的下一輪再賣
+                qty = available
+                price, _ = walk_book(book.bids, qty, side="SELL") if qty else (None, 0)
+            if price is None:
+                continue  # 跌停鎖死：和真實市場一樣賣不掉
+            ticket = OrderTicket(pos["symbol"], "SELL", qty, order_type=kind, confirmed=True)
+            est = {"cash_needed": 0.0, "max_loss": 0.0, "trade_date": today}
+            with _transaction(conn):
+                conn.execute(
+                    "UPDATE orders SET status = 'CANCELLED', reject_reason = '停損／停利已先觸發', reserved_cash = 0 "
+                    "WHERE account_id = ? AND symbol = ? AND side = 'SELL' AND status = 'PENDING';",
+                    (pos["account_id"], pos["symbol"]),
+                )
+                order_id = _insert_order(conn, int(pos["account_id"]), ticket, est, status="PENDING", now=now)
+                if _fill_order(conn, order_id, price, now=now) is None:
+                    triggered.append(order_id)
+
+    def rows(ids: list[int]) -> list[dict[str, Any]]:
+        return [_format_order_row(conn.execute("SELECT * FROM orders WHERE id = ?;", (i,)).fetchone()) for i in ids]
+
+    return {"filled": rows(filled), "triggered": rows(triggered)}
 
 
 def update_order_journal(
@@ -1047,342 +880,179 @@ def update_order_journal(
     return _format_order_row(updated)
 
 
-def sync_and_credit_dividends(
-    conn: sqlite3.Connection,
-    account_id: int,
-    actions: list[dict[str, Any]],
-    *,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """寫入除權息事件，並針對符合條件之持倉（first_bought_date < ex_date）自動將現金股利入帳。"""
-    acct = _ensure_account(conn, account_id, now=now)
-    now_iso = _iso_now(now)
-    saved_actions = 0
+# ---------------------------------------------------------------- 除權息
 
-    with conn:
-        for act in actions:
-            sym = str(act.get("symbol") or "").strip().upper()
-            ex_date = str(act.get("ex_date") or "").strip()
-            act_type = str(act.get("action_type") or "").strip().upper()
-            raw_amt = act.get("amount")
-            if not sym or not ex_date or act_type not in ("DIVIDEND", "SPLIT"):
-                continue
-            if raw_amt is None or isinstance(raw_amt, bool) or not isinstance(raw_amt, (int, float)):
-                continue
-            amt = float(raw_amt)
-            if not math.isfinite(amt) or amt <= 0:
-                continue
-            ratio_text = str(act["ratio_text"]) if act.get("ratio_text") is not None else None
-            conn.execute(
-                """
-                INSERT INTO corporate_actions (symbol, ex_date, action_type, amount, ratio_text, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, ex_date, action_type) DO UPDATE SET
-                    amount = excluded.amount,
-                    ratio_text = excluded.ratio_text,
-                    updated_at = excluded.updated_at;
-                """,
-                (sym, ex_date, act_type, amt, ratio_text, now_iso),
-            )
-            saved_actions += 1
 
-    pos_rows = conn.execute(
-        "SELECT symbol, quantity, first_bought_date FROM positions WHERE account_id = ? AND quantity > 0;",
-        (account_id,),
-    ).fetchall()
+def save_corporate_actions(conn: sqlite3.Connection, actions: list[dict[str, Any]], now: datetime | None = None) -> int:
+    rows = []
+    for act in actions:
+        amount = act.get("amount")
+        if act.get("action_type") in ("DIVIDEND", "SPLIT") and isinstance(amount, (int, float)) and math.isfinite(amount) and amount > 0:
+            rows.append((act["symbol"], act["ex_date"], act["action_type"], float(amount), act.get("ratio_text"), iso_utc(now)))
+    with _transaction(conn):
+        conn.executemany(
+            """INSERT INTO corporate_actions (symbol, ex_date, action_type, amount, ratio_text, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(symbol, ex_date, action_type) DO UPDATE SET
+                   amount = excluded.amount, ratio_text = excluded.ratio_text, updated_at = excluded.updated_at;""",
+            rows,
+        )
+    return len(rows)
 
-    newly_credited: list[dict[str, Any]] = []
-    credited_total = 0.0
-    split_notices: list[dict[str, Any]] = []
 
-    with conn:
-        fresh_acct = conn.execute("SELECT * FROM accounts WHERE id = ?;", (account_id,)).fetchone()
-        assert fresh_acct is not None
-        cash_balance = round(float(fresh_acct["cash_balance"]), 2)
-        init_cash = round(float(fresh_acct["initial_cash"]), 2)
-        daily_pnl = round(float(fresh_acct["daily_realized_pnl"]), 2)
+def _shares_before(conn: sqlite3.Connection, account_id: int, symbol: str, ex_date: str) -> int:
+    """重播成交紀錄，算出除權息日「前一天收盤」持有幾股。"""
+    events: list[tuple[str, int]] = []
+    for o in conn.execute(
+        "SELECT side, quantity, filled_at FROM orders WHERE account_id = ? AND symbol = ? AND status = 'FILLED';",
+        (account_id, symbol),
+    ).fetchall():
+        events.append((taipei_date_of(o["filled_at"]), int(o["quantity"]) if o["side"] == "BUY" else -int(o["quantity"])))
+    for s in conn.execute(
+        "SELECT ex_date, shares_delta FROM split_logs WHERE account_id = ? AND symbol = ?;", (account_id, symbol)
+    ).fetchall():
+        events.append((s["ex_date"], int(s["shares_delta"])))
+    return max(0, sum(delta for day, delta in events if day < ex_date))
 
-        for pos in pos_rows:
-            sym = str(pos["symbol"])
-            qty = int(pos["quantity"])
-            first_bought = str(pos["first_bought_date"] or "")
 
-            notice = _split_notice_for_position(conn, sym, first_bought or None)
-            if notice is not None:
-                split_notices.append(notice)
-
-            if not first_bought:
-                continue
-
-            div_actions = conn.execute(
-                """
-                SELECT ex_date, amount
-                FROM corporate_actions
-                WHERE symbol = ? AND action_type = 'DIVIDEND' AND amount > 0 AND ex_date > ?
-                ORDER BY ex_date ASC;
-                """,
-                (sym, first_bought),
+def apply_corporate_actions(conn: sqlite3.Connection, account_id: int, *, now: datetime | None = None) -> dict[str, Any]:
+    """對已到除權息日的持股調整股數並入帳現金股利。可重複執行，不會重複入帳。"""
+    _ensure_account(conn, account_id, now=now)
+    today, stamp = _taipei_date(now), iso_utc(now)
+    credited: list[dict[str, Any]] = []
+    splits: list[dict[str, Any]] = []
+    with _transaction(conn):
+        symbols = [r["symbol"] for r in conn.execute(
+            "SELECT DISTINCT symbol FROM orders WHERE account_id = ? AND status = 'FILLED';", (account_id,)).fetchall()]
+        for symbol in symbols:
+            actions = conn.execute(
+                "SELECT * FROM corporate_actions WHERE symbol = ? AND ex_date <= ? ORDER BY ex_date, action_type;",
+                (symbol, today),
             ).fetchall()
-
-            for d_act in div_actions:
-                ex_date = str(d_act["ex_date"])
-                cash_per_share = round(float(d_act["amount"]), 4)
-                total_cash = round(qty * cash_per_share, 2)
-                if total_cash <= 0:
+            for act in actions:
+                table = "split_logs" if act["action_type"] == "SPLIT" else "dividend_logs"
+                if conn.execute(
+                    f"SELECT 1 FROM {table} WHERE account_id = ? AND symbol = ? AND ex_date = ?;",
+                    (account_id, symbol, act["ex_date"]),
+                ).fetchone():
                     continue
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO dividend_logs
-                        (account_id, symbol, ex_date, shares, cash_per_share, total_cash, credited_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (account_id, sym, ex_date, qty, cash_per_share, total_cash, now_iso),
-                )
-                if cur.rowcount == 1:
-                    cash_balance = round(cash_balance + total_cash, 2)
-                    credited_total = round(credited_total + total_cash, 2)
-                    newly_credited.append(
-                        {
-                            "account_id": account_id,
-                            "symbol": sym,
-                            "ex_date": ex_date,
-                            "shares": qty,
-                            "cash_per_share": cash_per_share,
-                            "total_cash": total_cash,
-                            "credited_at": now_iso,
-                        }
+                shares = _shares_before(conn, account_id, symbol, act["ex_date"])
+                if shares <= 0:
+                    continue
+                if act["action_type"] == "SPLIT":
+                    ratio = float(act["amount"])
+                    delta = math.floor(shares * ratio + 1e-9) - shares
+                    pos = conn.execute(
+                        "SELECT * FROM positions WHERE account_id = ? AND symbol = ?;", (account_id, symbol)).fetchone()
+                    if pos is None or int(pos["quantity"]) + delta <= 0:
+                        continue
+                    qty = int(pos["quantity"])
+                    scaled = [round(pos[k] / ratio, 2) if pos[k] is not None else None for k in ("stop_loss_price", "take_profit_price")]
+                    conn.execute(
+                        """UPDATE positions SET quantity = ?, avg_cost = ?, stop_loss_price = ?, take_profit_price = ?, updated_at = ?
+                           WHERE account_id = ? AND symbol = ?;""",
+                        (qty + delta, round(float(pos["avg_cost"]) * qty / (qty + delta), 6), *scaled, stamp, account_id, symbol),
                     )
+                    conn.execute("INSERT INTO split_logs VALUES (?, ?, ?, ?, ?, ?, ?);",
+                                 (account_id, symbol, act["ex_date"], ratio, shares, delta, stamp))
+                    conn.execute(
+                        "UPDATE orders SET status = 'CANCELLED', reject_reason = '股票分割／配股，原委託價已失效', reserved_cash = 0 "
+                        "WHERE account_id = ? AND symbol = ? AND status = 'PENDING';", (account_id, symbol))
+                    splits.append({"symbol": symbol, "ex_date": act["ex_date"], "ratio": ratio, "shares_delta": delta})
+                else:
+                    # Yahoo 的歷史股利會隨之後的分割往回調整，入帳時要還原成當時的每股金額
+                    later = 1.0
+                    for s in actions:
+                        if s["action_type"] == "SPLIT" and s["ex_date"] > act["ex_date"]:
+                            later *= float(s["amount"])
+                    per_share = round(float(act["amount"]) * later, 6)
+                    total = float(math.floor(shares * per_share + 1e-9))  # 台股現金股利發放至元為止
+                    if total <= 0:
+                        continue
+                    conn.execute(
+                        """INSERT INTO dividend_logs (account_id, symbol, ex_date, shares, cash_per_share, total_cash, credited_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?);""",
+                        (account_id, symbol, act["ex_date"], shares, per_share, total, stamp))
+                    conn.execute("UPDATE accounts SET cash_balance = cash_balance + ?, updated_at = ? WHERE id = ?;",
+                                 (total, stamp, account_id))
+                    credited.append({"symbol": symbol, "ex_date": act["ex_date"], "shares": shares,
+                                     "cash_per_share": per_share, "total_cash": total})
+    return {"account_id": account_id, "newly_credited": credited,
+            "credited_total_cash": round(sum(c["total_cash"] for c in credited), 2), "splits_applied": splits}
 
-        if credited_total > 0:
-            conn.execute(
-                "UPDATE accounts SET cash_balance = ?, updated_at = ? WHERE id = ?;",
-                (cash_balance, now_iso, account_id),
-            )
-            if account_id == 1:
-                _sync_legacy_account_state(
-                    conn,
-                    initial_cash=init_cash,
-                    cash_balance=cash_balance,
-                    daily_realized_pnl=daily_pnl,
-                    now_iso=now_iso,
-                )
 
-    return {
-        "account_id": int(acct["id"]),
-        "actions_saved": saved_actions,
-        "newly_credited": newly_credited,
-        "credited_total_cash": round(credited_total, 2),
-        "split_notices": split_notices,
-    }
+# ---------------------------------------------------------------- 績效
 
 
-def record_equity_snapshot(
-    conn: sqlite3.Connection,
-    account_id: int = 1,
-    *,
-    source: str | None = None,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """寫入指定帳戶今日台北日期之資產快照（含 0050.TW 收盤價作為大盤基準）。"""
-    portfolio = get_portfolio(conn, source=source, account_id=account_id, now=now)
-    latest_prices = get_latest_prices(conn, source=source)
-    benchmark_close = latest_prices.get(BENCHMARK_SYMBOL)
-    snap_date = _taipei_date(now)
-    now_iso = _iso_now(now)
-
-    with conn:
+def record_equity_snapshot(conn: sqlite3.Connection, account_id: int = 1, *, now: datetime | None = None) -> None:
+    acct = _account_summary_dict(conn, _ensure_account(conn, account_id, now=now), get_latest_prices(conn))
+    with _transaction(conn):
         conn.execute(
-            """
-            INSERT INTO equity_snapshots
-                (account_id, snapshot_date, total_equity, cash_balance, positions_value,
-                 cumulative_dividends, benchmark_close, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(account_id, snapshot_date) DO UPDATE SET
-                total_equity = excluded.total_equity,
-                cash_balance = excluded.cash_balance,
-                positions_value = excluded.positions_value,
-                cumulative_dividends = excluded.cumulative_dividends,
-                benchmark_close = COALESCE(excluded.benchmark_close, equity_snapshots.benchmark_close),
-                updated_at = excluded.updated_at;
-            """,
-            (
-                account_id,
-                snap_date,
-                portfolio["total_equity"],
-                portfolio["cash_balance"],
-                portfolio["positions_value"],
-                portfolio["cumulative_dividends"],
-                round(float(benchmark_close), 2) if benchmark_close is not None else None,
-                now_iso,
-            ),
+            """INSERT OR REPLACE INTO equity_snapshots
+                   (account_id, snapshot_date, total_equity, cash_balance, positions_value, cumulative_dividends, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?);""",
+            (account_id, _taipei_date(now), acct["total_equity"], acct["cash_balance"], acct["positions_value"],
+             acct["cumulative_dividends"], iso_utc(now)),
         )
 
-    return {
-        "account_id": account_id,
-        "snapshot_date": snap_date,
-        "total_equity": portfolio["total_equity"],
-        "cash_balance": portfolio["cash_balance"],
-        "positions_value": portfolio["positions_value"],
-        "cumulative_dividends": portfolio["cumulative_dividends"],
-        "benchmark_close": round(float(benchmark_close), 2) if benchmark_close is not None else None,
-        "updated_at": now_iso,
-    }
+
+def benchmark_index(conn: sqlite3.Connection, symbol: str = BENCHMARK_SYMBOL) -> dict[str, float]:
+    """基準的含息還原指數（股利於除息日再投入），日期 → 指數值。
+
+    每次由日線重算，分割後不會像存死的收盤價那樣出現斷層。
+    """
+    dividends = {r["ex_date"]: float(r["amount"]) for r in conn.execute(
+        "SELECT ex_date, amount FROM corporate_actions WHERE symbol = ? AND action_type = 'DIVIDEND';", (symbol,)).fetchall()}
+    index: dict[str, float] = {}
+    units, value = 1.0, 0.0
+    for r in conn.execute(
+        "SELECT quote_time, close FROM market_quotes WHERE symbol = ? AND source = ? ORDER BY quote_time;", (symbol, PRICE_SOURCE)
+    ).fetchall():
+        day, close = taipei_date_of(r["quote_time"]), float(r["close"])
+        units *= 1.0 + dividends.get(day, 0.0) / close
+        value = units * close
+        index[day] = value
+    return index
 
 
-def get_performance(
-    conn: sqlite3.Connection,
-    account_id: int = 1,
-    *,
-    source: str | None = None,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """回傳帳戶績效曲線（含 0050.TW 基準比較）、現金股利明細、除權提醒與心態勝率復盤統計。"""
+def get_performance(conn: sqlite3.Connection, account_id: int = 1, *, now: datetime | None = None) -> dict[str, Any]:
     acct = _ensure_account(conn, account_id, now=now)
-    record_equity_snapshot(conn, account_id, source=source, now=now)
-    initial_cash = float(acct["initial_cash"])
+    initial = float(acct["initial_cash"])
+    index = benchmark_index(conn)
+    days = sorted(index)
 
-    snap_rows = conn.execute(
-        "SELECT * FROM equity_snapshots WHERE account_id = ? ORDER BY snapshot_date ASC;",
-        (account_id,),
-    ).fetchall()
+    def benchmark_on(day: str) -> float | None:
+        past = [d for d in days if d <= day]
+        return index[past[-1]] if past else None
 
-    base_benchmark: float | None = None
-    for sr in snap_rows:
-        bc = sr["benchmark_close"]
-        if bc is not None and float(bc) > 0:
-            base_benchmark = float(bc)
-            break
-
+    base: float | None = None
     snapshots: list[dict[str, Any]] = []
-    for sr in snap_rows:
-        eq = float(sr["total_equity"])
-        cum_div = float(sr["cumulative_dividends"])
-        bc = float(sr["benchmark_close"]) if sr["benchmark_close"] is not None else None
-        my_ret = round(((eq - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2)
-        price_ret = round(((eq - cum_div - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0, 2)
-        bench_ret = (
-            round(((bc - base_benchmark) / base_benchmark * 100.0), 2)
-            if (bc is not None and base_benchmark is not None and base_benchmark > 0)
-            else None
-        )
-        snapshots.append(
-            {
-                "snapshot_date": str(sr["snapshot_date"]),
-                "total_equity": round(eq, 2),
-                "cash_balance": round(float(sr["cash_balance"]), 2),
-                "positions_value": round(float(sr["positions_value"]), 2),
-                "cumulative_dividends": round(cum_div, 2),
-                "benchmark_close": round(bc, 2) if bc is not None else None,
-                "my_return_pct": my_ret,
-                "price_return_pct": price_ret,
-                "benchmark_return_pct": bench_ret,
-            }
-        )
-
-    div_rows = conn.execute(
-        """
-        SELECT id, account_id, symbol, ex_date, shares, cash_per_share, total_cash, credited_at
-        FROM dividend_logs
-        WHERE account_id = ?
-        ORDER BY ex_date DESC, id DESC;
-        """,
-        (account_id,),
-    ).fetchall()
-    dividends = [dict(r) for r in div_rows]
-
-    pos_rows = conn.execute(
-        "SELECT symbol, first_bought_date FROM positions WHERE account_id = ? AND quantity > 0;",
-        (account_id,),
-    ).fetchall()
-    split_notices: list[dict[str, Any]] = []
-    for pr in pos_rows:
-        notice = _split_notice_for_position(conn, str(pr["symbol"]), pr["first_bought_date"])
-        if notice is not None:
-            split_notices.append(notice)
-
-    closed_rows = conn.execute(
-        """
-        SELECT * FROM orders
-        WHERE account_id = ? AND side = 'SELL' AND status = 'FILLED'
-        ORDER BY id DESC;
-        """,
-        (account_id,),
-    ).fetchall()
-    closed_orders = [_format_order_row(r) for r in closed_rows]
-    mindset_summary = summarize_mindset_performance(closed_orders)
-    if isinstance(mindset_summary, dict):
-        mindset_stats = mindset_summary.get("stats") or mindset_summary.get("mindset_stats") or mindset_summary.get("tags") or []
-        journal_insight = str(mindset_summary.get("insight") or mindset_summary.get("journal_insight") or "")
-    else:
-        mindset_stats = []
-        journal_insight = ""
-
+    for r in conn.execute("SELECT * FROM equity_snapshots WHERE account_id = ? ORDER BY snapshot_date;", (account_id,)).fetchall():
+        value = benchmark_on(r["snapshot_date"])
+        base = base if base is not None else value
+        snapshots.append({
+            "snapshot_date": r["snapshot_date"],
+            "total_equity": round(float(r["total_equity"]), 2),
+            "cumulative_dividends": round(float(r["cumulative_dividends"]), 2),
+            "my_return_pct": round((float(r["total_equity"]) - initial) / initial * 100.0, 2),
+            "benchmark_return_pct": round((value / base - 1.0) * 100.0, 2) if value and base else None,
+        })
+    dividends = [dict(r) for r in conn.execute(
+        "SELECT * FROM dividend_logs WHERE account_id = ? ORDER BY ex_date DESC, id DESC;", (account_id,)).fetchall()]
+    splits = [dict(r) for r in conn.execute(
+        "SELECT * FROM split_logs WHERE account_id = ? ORDER BY ex_date DESC;", (account_id,)).fetchall()]
+    closed = [_format_order_row(r) for r in conn.execute(
+        "SELECT * FROM orders WHERE account_id = ? AND side = 'SELL' AND status = 'FILLED' ORDER BY id DESC;", (account_id,)).fetchall()]
+    mindset = summarize_mindset_performance(closed)
     return {
         "account_id": account_id,
         "account_name": str(acct["name"]),
         "benchmark_symbol": BENCHMARK_SYMBOL,
         "snapshots": snapshots,
         "dividends": dividends,
+        "splits": splits,
         "cumulative_dividends": round(sum(float(d["total_cash"]) for d in dividends), 2),
-        "split_notices": split_notices,
-        "mindset_stats": mindset_stats,
-        "journal_insight": journal_insight,
+        "mindset_stats": mindset["stats"],
+        "journal_insight": mindset["insight"],
         "mindset_tag_labels": dict(MINDSET_TAGS),
     }
-
-
-def check_stop_triggers(
-    conn: sqlite3.Connection,
-    *,
-    source: str | None = None,
-    account_id: int | None = None,
-    now: datetime | None = None,
-) -> list[dict[str, Any]]:
-    """掃描指定帳戶（或全部帳戶）持倉是否觸發自動停損或停利條件，觸發時以最新市價自動賣出。"""
-    latest_prices = get_latest_prices(conn, source=source)
-    if account_id is not None:
-        pos_rows = conn.execute(
-            "SELECT * FROM positions WHERE account_id = ? AND quantity > 0;",
-            (account_id,),
-        ).fetchall()
-    else:
-        pos_rows = conn.execute("SELECT * FROM positions WHERE quantity > 0;").fetchall()
-
-    triggered: list[dict[str, Any]] = []
-    for row in pos_rows:
-        acct_id = int(row["account_id"])
-        symbol = row["symbol"]
-        price = latest_prices.get(symbol)
-        if price is None:
-            continue
-
-        sl = row["stop_loss_price"]
-        tp = row["take_profit_price"]
-        trigger_type: str | None = None
-        if sl is not None and price <= float(sl):
-            trigger_type = "STOP_LOSS"
-        elif tp is not None and price >= float(tp):
-            trigger_type = "TAKE_PROFIT"
-
-        if trigger_type is None:
-            continue
-
-        req = OrderRequest(
-            symbol=symbol,
-            side="SELL",
-            quantity=int(row["quantity"]),
-            price=float(price),
-            confirmed_by_user=True,
-        )
-        ok, _, filled = execute_order(
-            conn,
-            req,
-            order_type=trigger_type,
-            source=source,
-            account_id=acct_id,
-            now=now,
-        )
-        if ok and filled:
-            triggered.append(filled)
-
-    return triggered

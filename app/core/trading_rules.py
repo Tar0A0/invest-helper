@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from datetime import date
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
 TW_BASE_FEE_RATE = 0.001425
@@ -12,7 +14,7 @@ TW_STOCK_TAX_RATE = 0.003
 TW_ETF_TAX_RATE = 0.001
 
 MINDSET_TAGS: dict[str, str] = {
-    "system_signal": "系統白話建議",
+    "system_signal": "看系統趨勢狀態",
     "value_hold": "存股價值",
     "pullback_add": "回檔分批",
     "social_tip": "聽社群報牌",
@@ -25,6 +27,62 @@ def is_etf_symbol(symbol: str) -> bool:
     """判斷是否為台股 ETF（代碼小數點前以 '00' 開頭，如 0050.TW、0056.TW）。"""
     code = (symbol or "").strip().upper().split(".", 1)[0]
     return code.startswith("00")
+
+
+def securities_tax_rate(symbol: str, on: date | None = None) -> float:
+    """賣出證交稅率：個股 0.3%、ETF 0.1%、債券 ETF 停徵至 2036-12-31（主動式債券 ETF 自 2027 年起適用）。"""
+    if not is_etf_symbol(symbol):
+        return TW_STOCK_TAX_RATE
+    code = symbol.strip().upper().split(".", 1)[0]
+    day = on or date.today()
+    if day <= date(2036, 12, 31) and (code.endswith("B") or (code.endswith("D") and day >= date(2027, 1, 1))):
+        return 0.0
+    return TW_ETF_TAX_RATE
+
+
+def tick_size(symbol: str, price: float) -> Decimal:
+    """台股升降單位（檔位）。"""
+    if is_etf_symbol(symbol):
+        return Decimal("0.01") if price < 50 else Decimal("0.05")
+    for ceiling, tick in ((10, "0.01"), (50, "0.05"), (100, "0.1"), (500, "0.5"), (1000, "1")):
+        if price < ceiling:
+            return Decimal(tick)
+    return Decimal("5")
+
+
+def round_to_tick(symbol: str, price: float, *, up: bool = False) -> float:
+    tick = tick_size(symbol, price)
+    steps = (Decimal(str(price)) / tick).to_integral_value(ROUND_CEILING if up else ROUND_FLOOR)
+    return float(max(steps, Decimal(1)) * tick)
+
+
+def is_valid_tick(symbol: str, price: float) -> bool:
+    return Decimal(str(price)) % tick_size(symbol, price) == 0
+
+
+def price_limit_range(symbol: str, reference: float) -> tuple[float, float]:
+    """以參考價推算次一交易日的（跌停價, 漲停價），±10% 並向內取檔位。"""
+    ref = Decimal(str(reference))
+    return (
+        round_to_tick(symbol, float(ref * Decimal("0.9")), up=True),
+        round_to_tick(symbol, float(ref * Decimal("1.1"))),
+    )
+
+
+def walk_book(
+    levels: list[tuple[float, int]], quantity: int, *, side: str, limit_price: float | None = None
+) -> tuple[float | None, int]:
+    """從最佳檔開始逐檔吃單，回傳（成交均價, 可成交股數）；五檔量不足時均價為 None。"""
+    remaining, cost = quantity, 0.0
+    for price, size in levels:
+        if limit_price is not None and (price > limit_price if side == "BUY" else price < limit_price):
+            break
+        take = min(remaining, size)
+        cost += take * price
+        remaining -= take
+        if remaining == 0:
+            return round(cost / quantity, 4), quantity
+    return None, quantity - remaining
 
 
 def calculate_tw_trade_costs(
@@ -55,7 +113,7 @@ def calculate_tw_trade_costs(
         fee = max(min_fee, int(notional * TW_BASE_FEE_RATE * discount))
 
     if side_upper == "SELL":
-        tax_rate = TW_ETF_TAX_RATE if is_etf_symbol(symbol) else TW_STOCK_TAX_RATE
+        tax_rate = securities_tax_rate(symbol)
         tax = int(notional * tax_rate) if notional > 0.0 else 0
     else:
         tax_rate = 0.0

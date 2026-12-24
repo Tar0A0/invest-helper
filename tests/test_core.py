@@ -31,7 +31,7 @@ class CoreModulesTest(unittest.TestCase):
             self.assertIsNotNone(risk)
             self.assertAlmostEqual(risk["max_single_position_pct"], 0.20)
             self.assertEqual(risk["max_orders_per_hour"], 3)
-            self.assertEqual(schedules["cnt"], 6)
+            self.assertEqual(schedules["cnt"], 3)
         finally:
             conn.close()
 
@@ -144,9 +144,10 @@ class CoreModulesTest(unittest.TestCase):
                     now=now + timedelta(minutes=idx * 5),
                 )
                 self.assertTrue(res_ok.allowed)
-                guard.record_order(
-                    conn, ok_order, status="FILLED", max_loss_estimate=res_ok.max_loss_estimate,
-                    now=now + timedelta(minutes=idx * 5),
+                conn.execute(
+                    "INSERT INTO orders (symbol, side, order_type, quantity, price, status, created_at) "
+                    "VALUES ('2330.TW', 'BUY', 'MANUAL', 5, 1000, 'FILLED', ?);",
+                    ((now + timedelta(minutes=idx * 5)).strftime("%Y-%m-%dT%H:%M:%SZ"),),
                 )
 
             res_freq = guard.evaluate_order(

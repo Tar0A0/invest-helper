@@ -9,12 +9,14 @@ const state = {
   performance: null,
   selectedSymbol: null,
   pendingOrder: null,
-  pendingCheck: null,
   editingOrderId: null,
   classGroup: "",
   selectedCategoryKey: "",
-  allClasses: [],
-  orderClassQuotes: [],
+  orderSymbol: null,
+  orderQuote: null,
+  previewTimer: null,
+  previewSeq: 0,
+  chartSymbol: null,
   syncTimer: null,
   lastDataVersion: null,
   lastTickCount: null,
@@ -26,8 +28,7 @@ const state = {
   lastZeroPollAt: 0,
   initialOverviewLoadedAt: 0,
   searchTimer: null,
-  activeSource: "yahoo",
-  aiStatus: { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: false },
+  aiStatus: { configured: false, model: "", reason: "", message: "", loaded: false },
   aiDailyBrief: null,
   aiDailyLoading: false,
   aiDailyError: null,
@@ -53,7 +54,7 @@ const GUIDE_STORAGE_KEY = "stockmate-guide-dismissed";
 const ACCOUNT_STORAGE_KEY = "stockmate-account-id";
 
 const MINDSET_TAG_DEFS = [
-  { key: "system_signal", label: "系統白話建議", warn: false },
+  { key: "system_signal", label: "看系統趨勢狀態", warn: false },
   { key: "value_hold", label: "存股價值", warn: false },
   { key: "pullback_add", label: "回檔分批", warn: false },
   { key: "social_tip", label: "聽社群報牌", warn: true },
@@ -77,11 +78,6 @@ function parseMindsetTags(raw) {
   return out;
 }
 
-function isEtfSymbol(symbol) {
-  const code = String(symbol || "").trim().split(".")[0] || "";
-  return code.startsWith("00");
-}
-
 function getAccountFeeConfig() {
   const acct = state.currentAccount || {};
   return {
@@ -98,46 +94,9 @@ function formatDiscountZh(discount) {
   return `${Number((val * 10).toFixed(2))} 折`;
 }
 
-function calcTwCosts(symbol, side, shares, price) {
-  const { feeDiscount, minFeeLot, minFeeOdd } = getAccountFeeConfig();
-  const notional = shares > 0 && price > 0 ? Math.round(shares * price * 100) / 100 : 0;
-  const isOddLot = shares % 1000 !== 0;
-  const minFee = isOddLot ? minFeeOdd : minFeeLot;
-  const fee = notional > 0 ? Math.max(minFee, Math.floor(notional * 0.001425 * feeDiscount)) : 0;
-  const taxRate = isEtfSymbol(symbol) ? 0.001 : 0.003;
-  const tax = side === "SELL" && notional > 0 ? Math.floor(notional * taxRate) : 0;
-  return {
-    notional,
-    isOddLot,
-    fee,
-    tax,
-    taxRate,
-    totalCost: fee + tax,
-    netCashDelta: side === "BUY" ? -(notional + fee) : notional - fee - tax,
-  };
-}
-
-function estimateRoundtripLoss(symbol, shares, price, sl) {
-  const buy = calcTwCosts(symbol, "BUY", shares, price);
-  if (sl !== null && Number.isFinite(sl) && sl > 0 && sl < price) {
-    const sellAtSl = calcTwCosts(symbol, "SELL", shares, sl);
-    const priceLoss = (price - sl) * shares;
-    return {
-      priceLoss,
-      buyFee: buy.fee,
-      estSellFee: sellAtSl.fee,
-      estSellTax: sellAtSl.tax,
-      netMaxLoss: priceLoss + buy.fee + sellAtSl.fee + sellAtSl.tax,
-    };
-  }
-  return {
-    priceLoss: buy.notional,
-    buyFee: buy.fee,
-    estSellFee: 0,
-    estSellTax: 0,
-    netMaxLoss: buy.notional + buy.fee,
-  };
-}
+const signed = (n, digits = 2) => `${Number(n) >= 0 ? "+" : ""}${Number(n).toFixed(digits)}`;
+const signedMoney = (n) => `${Number(n) >= 0 ? "+" : ""}${fmtMoney(n)}`;
+const signCls = (n) => (Number(n) > 0 ? "pos" : (Number(n) < 0 ? "neg" : ""));
 
 function formatTaipeiTime(isoStr) {
   if (!isoStr) return "";
@@ -198,7 +157,7 @@ const GLOSSARY_TERMS = [
     title: "成交量倍數",
     code: "VOL RATIO",
     metaphor: "生活比喻：店門口今天的「排隊人潮和平常比多了幾倍」。",
-    desc: "今日成交量除以近 5 日平均量。1.0x 代表平常熱度；1.5x 以上代表市場突然聚焦。若「價漲量增」代表買氣有跟上；若「爆量長黑下跌」則要提防大戶急著撤退。",
+    desc: "最近一個收盤日的成交量除以近 20 日平均量。1.0x 代表平常熱度；1.5x 以上代表市場突然聚焦。若「價漲量增」代表買氣有跟上；若「爆量長黑下跌」則要提防大戶急著撤退。",
     tip: "新手口訣：價漲搭配溫和放量較健康，無量上漲或爆量下殺都要提高警覺。",
   },
   {
@@ -230,31 +189,39 @@ const GLOSSARY_TERMS = [
     title: "停損價 / 停利價",
     code: "STOP LOSS / TAKE PROFIT",
     metaphor: "生活比喻：投資的「安全氣囊」與「到站下車鬧鐘」。",
-    desc: "停損價是下單前就先決定好「看錯最多願意賠多少就自動賣出」，避免小虧滾成大套牢；停利價是漲到目標就先落袋為安，防止帳面獲利坐過山車又吐回去。",
+    desc: "停損價是下單前就先決定好「看錯最多願意賠多少就自動賣出」；股價跳空或跌停鎖死時，實際賣價可能更差。停利價是漲到目標就先落袋為安，防止帳面獲利坐過山車又吐回去。",
     tip: "新手口訣：進場前先設好停損價（常見買價 -5% 或參考防守價下方），再決定買幾股。",
   },
   {
     key: "max_drawdown",
-    title: "歷史最大回撤與獲利因子",
-    code: "MDD / PROFIT FACTOR",
-    metaphor: "生活比喻：「從山頂摔到谷底最痛的一次」與「賺的錢是賠的錢的幾倍」。",
-    desc: "歷史最大連續回檔（最大回撤）顯示回測期間訊號最慘曾連續回吐多少百分比，用來預先評估心理承受度；獲利因子＝總獲利÷總虧損，大於 1 代表長期賺多賠少，數值越高策略越穩健。",
-    tip: "新手口訣：不能只看命中率，同時看最大回檔與賺賠比，才知道策略扛不扛得住逆風。",
+    title: "最大回撤",
+    code: "MAX DRAWDOWN",
+    metaphor: "生活比喻：從山頂摔到谷底最痛的那一次。",
+    desc: "回測期間，資產從最高點往下跌最多跌掉幾 %。數字越大，代表中途要忍受的帳面虧損越大；例如 50% 回撤要再漲 100% 才會回本。",
+    tip: "新手口訣：先問自己能不能忍受這個跌幅，再看報酬率。",
   },
   {
     key: "risk_guard",
     title: "單標上限 20% 與冷靜鎖",
     code: "RISK GUARD",
     metaphor: "生活比喻：「雞蛋不放同一個籃子」加上「衝動暫停鍵」。",
-    desc: "本系統規定單一股票最多只佔模擬總資產 20%，避免重壓一檔踩雷傷筋動骨；當日已實現虧損達 -5% 或短時間內連續頻繁下單時，系統會自動鎖住買進功能，強迫先冷靜再做決定。",
+    desc: "本系統規定單一股票最多只佔模擬總資產 20%，避免重壓一檔踩雷傷筋動骨；當日已實現虧損達 -5% 時，買進會鎖到隔天；1 小時內手動下單超過 3 次也會先暫停，強迫先冷靜再做決定。賣出不受限制。",
     tip: "新手口訣：風控不是為了限制獲利，而是確保你在最衝動的時候不會把本金輸光。",
+  },
+  {
+    key: "order_type",
+    title: "市價與限價",
+    code: "MARKET / LIMIT",
+    metaphor: "生活比喻：市價是「多少錢都現在買」，限價是「超過這個價我就不買」。",
+    desc: "市價單會依即時五檔由最好的價格往下吃，量大時平均價會變差。限價單只在價格到你指定的位置（或更好）才成交，當天沒成交就失效。",
+    tip: "新手口訣：冷門股、買賣價差大的股票，用限價比較不會買貴。",
   },
   {
     key: "tw_trade_costs",
     title: "整張 / 零股與台股費稅",
     code: "FEE & TAX",
     metaphor: "生活比喻：買股票像搭計程車，有「起跳價（低消）」與賣出時的「過路費（證交稅）」。",
-    desc: "台股 1 張等於 1,000 股；資金較小時可用零股買 1～999 股。買進與賣出各收一次 0.1425% × 券商折數（預設 2.8 折，整張低消 20 元、零股低消 1 元）；賣出時政府另收證交稅（個股 0.3%、ETF 如 0050/0056 僅 0.1%）。",
+    desc: "台股 1 張等於 1,000 股；資金較小時可用零股買 1～999 股。買進與賣出各收一次 0.1425% × 券商折數（預設 2.8 折，整張低消 20 元、零股低消 1 元）；賣出時政府另收證交稅（個股 0.3%、ETF 0.1%、債券 ETF 免稅）。",
     tip: "新手口訣：頻繁短進短出會被手續費與證交稅吃掉獲利，下單前務必看含費稅的真實損益。",
   },
 ];
@@ -429,19 +396,36 @@ function buildSparkline(values, isUp) {
 }
 
 function buildAiSetupCard(contextLabel = "") {
-  const envVar = state.aiStatus?.env_var || "GEMINI_API_KEY";
-  return el("div", { class: "ai-setup-card" }, [
-    el("strong", { text: `尚未偵測到伺服器環境變數 ${envVar}` }),
+  const { model, reason, message } = state.aiStatus;
+  const command = `ollama pull ${model}`;
+  const nodes = [
+    el("strong", { text: message || "本機 AI 尚未就緒" }),
     el("p", {
       class: "muted-text",
-      text: `${contextLabel ? `${contextLabel}：` : ""}為確保金鑰安全，本網站不提供網頁輸入 API Key，請先於終端設定環境變數後重啟伺服器：`,
+      text: `${contextLabel ? `${contextLabel}：` : ""}AI 在這台電腦上執行，不需要金鑰，資料也不會傳到外部。`,
     }),
-    el("code", {
-      class: "ai-code-cmd",
-      text: `$env:${envVar}="你的金鑰"; python -m app.web`,
-    }),
-    el("span", { class: "muted-text", text: "未設定時，系統既有白話量化分析與模擬交易功能皆可正常運作。" }),
-  ]);
+  ];
+  if (reason === "not_running") {
+    nodes.push(
+      el("p", {}, [
+        el("a", {
+          href: "https://ollama.com/download",
+          target: "_blank",
+          rel: "noopener noreferrer",
+          text: "下載 Ollama",
+        }),
+        el("span", { text: "，安裝並開啟後，在終端機下載模型（只需一次）：" }),
+      ]),
+    );
+  }
+  if (reason === "not_running" || reason === "model_missing") {
+    nodes.push(el("code", { class: "ai-code-cmd", text: command }));
+  }
+  nodes.push(
+    el("button", { type: "button", class: "btn btn-ghost btn-sm", text: "重新檢查", onclick: loadAiStatus }),
+    el("span", { class: "muted-text", text: "沒有 AI 時，行情、量化分析與模擬交易都能正常使用。" }),
+  );
+  return el("div", { class: "ai-setup-card" }, nodes);
 }
 
 function updateAiStatusBadge() {
@@ -452,12 +436,12 @@ function updateAiStatusBadge() {
       pill.textContent = "AI 檢查中...";
       pill.classList.remove("is-ready");
     } else if (state.aiStatus.configured) {
-      pill.textContent = `Gemini · ${state.aiStatus.model || "已啟用"}`;
-      pill.title = "已透過伺服器環境變數 GEMINI_API_KEY 安全啟用";
+      pill.textContent = `本機 AI · ${state.aiStatus.model}`;
+      pill.title = "在這台電腦上執行，資料不會傳到外部";
       pill.classList.add("is-ready");
     } else {
-      pill.textContent = "Gemini 未啟用";
-      pill.title = "尚未設定伺服器環境變數 GEMINI_API_KEY";
+      pill.textContent = "本機 AI 未就緒";
+      pill.title = state.aiStatus.message;
       pill.classList.remove("is-ready");
     }
   }
@@ -484,7 +468,7 @@ function renderAiDailyBrief() {
   if (!state.aiStatus.configured && !state.aiDailyLoading) {
     box.replaceChildren(
       el("div", { class: "ai-box-head" }, [
-        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · 環境變數啟用指引" }),
+        el("span", { class: "eyebrow", text: "本機 AI · 啟用方式" }),
         el("button", {
           type: "button",
           class: "btn btn-ghost btn-sm",
@@ -502,8 +486,8 @@ function renderAiDailyBrief() {
 
   if (state.aiDailyLoading) {
     box.replaceChildren(
-      el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT" }),
-      el("p", { class: "muted-text", text: "正在整合目前自選股量化指標與盤面健康度，請稍候..." }),
+      el("span", { class: "eyebrow", text: "本機 AI · 盤勢解讀" }),
+      el("p", { class: "muted-text", text: "正在整合目前自選股量化指標與趨勢分數，請稍候..." }),
     );
     return;
   }
@@ -511,7 +495,7 @@ function renderAiDailyBrief() {
   if (state.aiDailyError) {
     box.replaceChildren(
       el("div", { class: "ai-box-head" }, [
-        el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT" }),
+        el("span", { class: "eyebrow", text: "本機 AI · 盤勢解讀" }),
         el("button", {
           type: "button",
           class: "btn btn-ghost btn-sm",
@@ -532,7 +516,7 @@ function renderAiDailyBrief() {
   const b = d.brief;
   const focusPoints = Array.isArray(b.focus_points) ? b.focus_points.filter((p) => String(p || "").trim()) : [];
   const metaParts = [
-    d.model || state.aiStatus.model || "Gemini",
+    d.model || state.aiStatus.model || "本機 AI",
     d.generated_at ? `產出 ${formatTaipeiTime(d.generated_at)}` : "",
     d.cached ? "快取命中" : "即時產出",
   ].filter(Boolean);
@@ -541,7 +525,7 @@ function renderAiDailyBrief() {
     ...[
       el("div", { class: "ai-box-head" }, [
         el("div", {}, [
-          el("span", { class: "eyebrow", text: "GEMINI DAILY INSIGHT · AI 深度盤勢解讀" }),
+          el("span", { class: "eyebrow", text: "本機 AI · 深度盤勢解讀" }),
           el("span", { class: "ai-meta-line", text: metaParts.join(" · ") }),
         ]),
         el("div", { class: "btn-group" }, [
@@ -580,20 +564,12 @@ function renderAiDailyBrief() {
 async function loadAiStatus() {
   try {
     const res = await api("/api/ai/status");
-    if (res.ok && res.data) {
-      state.aiStatus = {
-        configured: Boolean(res.data.configured),
-        model: res.data.model || "",
-        env_var: res.data.env_var || "GEMINI_API_KEY",
-        loaded: true,
-      };
-    } else {
-      state.aiStatus = { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: true };
-    }
+    if (!res.ok) throw new Error();
+    state.aiStatus = { ...res.data, loaded: true };
   } catch {
-    state.aiStatus = { configured: false, model: "", env_var: "GEMINI_API_KEY", loaded: true };
+    state.aiStatus = { configured: false, model: "", reason: "", message: "無法取得本機 AI 狀態", loaded: true };
   }
-  updateAiStatusBadge();
+  renderAiDailyBrief();
   const curStock = state.stocks.find((s) => s.symbol === state.selectedSymbol);
   if (curStock) renderInspectorAiSlot(curStock);
 }
@@ -616,7 +592,7 @@ async function requestAiDailyBrief(forceRefresh = false) {
     if (res.ok && res.data) {
       state.aiDailyBrief = res.data;
     } else if (res.status === 503 || res.data?.configured === false) {
-      state.aiStatus.configured = false;
+      await loadAiStatus();
       state.aiDailyBrief = null;
     } else {
       state.aiDailyError = res.data?.error || "AI 盤勢解讀暫時無法取得，請稍後再試。";
@@ -647,10 +623,10 @@ async function requestAiStockAnalysis(stock, forceRefresh = false) {
       body: JSON.stringify({ symbol: sym, force_refresh: Boolean(forceRefresh) }),
     });
     if (res.ok && res.data) {
-      const cacheKey = `${sym}::${state.activeSource}`;
+      const cacheKey = sym;
       state.aiStockCache[cacheKey] = res.data;
     } else if (res.status === 503 || res.data?.configured === false) {
-      state.aiStatus.configured = false;
+      await loadAiStatus();
     } else {
       state.aiStockError[sym] = res.data?.error || "AI 個股診斷暫時無法取得，請稍後再試。";
     }
@@ -705,7 +681,7 @@ async function submitAiStockQuestion(stock, rawQuestion) {
         state.aiQaHistory[sym] = state.aiQaHistory[sym].slice(0, 6);
       }
     } else if (res.status === 503 || res.data?.configured === false) {
-      state.aiStatus.configured = false;
+      await loadAiStatus();
     } else {
       state.aiQaError[sym] = res.data?.error || "AI 小助教暫時無法回答，請稍後再試。";
     }
@@ -720,7 +696,7 @@ async function submitAiStockQuestion(stock, rawQuestion) {
 
 function buildInspectorAiNodes(stock) {
   const sym = stock.symbol;
-  const cacheKey = `${sym}::${state.activeSource}`;
+  const cacheKey = sym;
   const cachedData = state.aiStockCache[cacheKey] || null;
   const isLoadingAnalysis = Boolean(state.aiStockLoading[sym]);
   const analysisError = state.aiStockError[sym] || null;
@@ -745,7 +721,7 @@ function buildInspectorAiNodes(stock) {
     const a = cachedData.analysis;
     const kl = a.key_levels || {};
     const metaParts = [
-      cachedData.model || state.aiStatus.model || "Gemini",
+      cachedData.model || state.aiStatus.model || "本機 AI",
       cachedData.generated_at ? `產出 ${formatTaipeiTime(cachedData.generated_at)}` : "",
       cachedData.cached ? "快取命中" : "即時產出",
     ].filter(Boolean);
@@ -791,7 +767,7 @@ function buildInspectorAiNodes(stock) {
     analysisBodyNodes.push(
       el("p", {
         class: "muted-text",
-        text: "點擊右側按鈕，由 Gemini 依據本系統已驗證的量化指標產出白話深度診斷、短中期趨勢走向與多空觀察價位。",
+        text: "點擊右側按鈕，由本機 AI 依據本系統已驗證的量化指標產出白話深度診斷、短中期趨勢走向與多空觀察價位。",
       }),
     );
   }
@@ -803,7 +779,7 @@ function buildInspectorAiNodes(stock) {
     maxlength: "400",
     placeholder: isConfigured
       ? `對 ${stock.name} 有疑問？例如：現在追高風險大嗎？`
-      : "設定 GEMINI_API_KEY 環境變數後即可啟用白話問答",
+      : "本機 AI 就緒後即可提問",
     value: state.aiQaDraft[sym] || "",
   });
   qaInput.disabled = qaLoading;
@@ -861,7 +837,7 @@ function buildInspectorAiNodes(stock) {
     qaForm,
     !isConfigured ? buildAiSetupCard("啟用個股白話問答小助教") : null,
     qaLoading
-      ? el("p", { class: "muted-text", text: `Gemini 正在整理 ${stock.name} 數據並撰寫白話回覆...` })
+      ? el("p", { class: "muted-text", text: `本機 AI 正在整理 ${stock.name} 數據並撰寫白話回覆...` })
       : null,
     qaError ? el("p", { class: "risk-note risk-note-warn", text: qaError }) : null,
     qaList.length
@@ -874,7 +850,7 @@ function buildInspectorAiNodes(stock) {
               el("p", { class: "ai-qa-a", text: item.answer }),
               el("span", {
                 class: "ai-meta-line",
-                text: [item.model || "Gemini", item.generated_at ? formatTaipeiTime(item.generated_at) : ""].filter(Boolean).join(" · "),
+                text: [item.model || "本機 AI", item.generated_at ? formatTaipeiTime(item.generated_at) : ""].filter(Boolean).join(" · "),
               }),
               item.disclaimer ? el("p", { class: "ai-disclaimer", text: item.disclaimer }) : null,
             ]),
@@ -887,7 +863,7 @@ function buildInspectorAiNodes(stock) {
     el("section", { class: "ai-inspector-section", "aria-label": "AI 深度診斷與走向推演" }, [
       el("div", { class: "ai-box-head" }, [
         el("div", {}, [
-          el("span", { class: "eyebrow", text: "GEMINI AI · 深度診斷與趨勢走向" }),
+          el("span", { class: "eyebrow", text: "本機 AI · 深度診斷與趨勢走向" }),
         ]),
         el("div", { class: "btn-group" }, [
           el("button", {
@@ -912,6 +888,89 @@ function renderInspectorAiSlot(stock) {
   aiSlot.replaceChildren(...buildInspectorAiNodes(stock));
 }
 
+/** 有今日即時報價就用即時價，否則退回最近收盤價。 */
+function displayQuote(stock) {
+  const live = stock.live;
+  if (live) {
+    return { price: live.price, changePct: live.change_pct, label: `${live.trade_date.slice(5)} ${formatTaipeiTime(live.trade_time)}` };
+  }
+  return stock.ready
+    ? { price: stock.latest_close, changePct: stock.change_pct, label: `${stock.as_of} 收盤` }
+    : { price: null, changePct: 0, label: "尚無報價" };
+}
+
+function svgEl(tag, attrs, text = null) {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+  if (text !== null) n.textContent = text;
+  return n;
+}
+
+async function loadPriceChart(symbol) {
+  state.chartSymbol = symbol;
+  const res = await api(`/api/stocks/${encodeURIComponent(symbol)}/chart`);
+  const box = document.getElementById("inspector-chart");
+  if (!box || state.chartSymbol !== symbol) return;
+  if (!res.ok) {
+    box.replaceChildren(el("p", { class: "muted-text", text: res.data.error }));
+    return;
+  }
+  const bars = res.data.bars;
+  const W = 420, H = 210, padR = 46, priceH = 150, volTop = 164, volH = 30;
+  const plotW = W - padR;
+  const hi = Math.max(...bars.map((b) => Math.max(b.high, b.ma20 ?? 0)));
+  const lo = Math.min(...bars.map((b) => Math.min(b.low, b.ma20 ?? Infinity)));
+  const maxVol = Math.max(...bars.map((b) => b.volume), 1);
+  const step = plotW / bars.length;
+  const x = (i) => (i + 0.5) * step;
+  const y = (v) => 8 + ((hi - v) / (hi - lo || 1)) * (priceH - 8);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${symbol} 近 ${bars.length} 個交易日 K 線與月線` });
+  for (const v of [hi, (hi + lo) / 2, lo]) {
+    svg.append(
+      svgEl("line", { x1: 0, x2: plotW, y1: y(v), y2: y(v), stroke: "var(--border)", "stroke-width": 0.6 }),
+      svgEl("text", { x: plotW + 5, y: y(v) + 3.5, fill: "var(--muted)", "font-size": 10, "font-family": "var(--font-mono)" }, fmtMoney(Number(v.toFixed(1)))),
+    );
+  }
+  bars.forEach((b, i) => {
+    const color = b.close >= b.open ? "var(--up)" : "var(--down)";
+    const top = y(Math.max(b.open, b.close));
+    svg.append(
+      svgEl("line", { x1: x(i), x2: x(i), y1: y(b.high), y2: y(b.low), stroke: color, "stroke-width": 0.8 }),
+      svgEl("rect", { x: x(i) - step * 0.36, y: top, width: step * 0.72, height: Math.max(0.8, y(Math.min(b.open, b.close)) - top), fill: color }),
+      svgEl("rect", { x: x(i) - step * 0.36, y: volTop + volH * (1 - b.volume / maxVol), width: step * 0.72, height: volH * (b.volume / maxVol), fill: color, "fill-opacity": 0.35 }),
+    );
+  });
+  svg.append(svgEl("polyline", {
+    fill: "none", stroke: "var(--accent)", "stroke-width": 1.4,
+    points: bars.map((b, i) => (b.ma20 === null ? null : `${x(i).toFixed(1)},${y(b.ma20).toFixed(1)}`)).filter(Boolean).join(" "),
+  }));
+  const cursor = svgEl("line", { y1: 4, y2: volTop + volH, stroke: "var(--muted)", "stroke-width": 0.7, "stroke-dasharray": "3 2", visibility: "hidden" });
+  svg.append(
+    cursor,
+    svgEl("text", { x: 0, y: H - 3, fill: "var(--muted)", "font-size": 10, "font-family": "var(--font-mono)" }, bars[0].date),
+    svgEl("text", { x: plotW, y: H - 3, "text-anchor": "end", fill: "var(--muted)", "font-size": 10, "font-family": "var(--font-mono)" }, bars[bars.length - 1].date),
+  );
+  const readout = el("p", { class: "chart-readout mono" });
+  const show = (i) => {
+    const b = bars[i];
+    readout.textContent = `${b.date.slice(5)} 開${fmtMoney(b.open)} 高${fmtMoney(b.high)} 低${fmtMoney(b.low)} 收${fmtMoney(b.close)} 月線${b.ma20 === null ? "--" : fmtMoney(b.ma20)}`;
+  };
+  show(bars.length - 1);
+  svg.addEventListener("pointermove", (ev) => {
+    const r = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(bars.length - 1, Math.floor((((ev.clientX - r.left) / r.width) * W) / step)));
+    cursor.setAttribute("x1", x(i));
+    cursor.setAttribute("x2", x(i));
+    cursor.setAttribute("visibility", "visible");
+    show(i);
+  });
+  svg.addEventListener("pointerleave", () => {
+    cursor.setAttribute("visibility", "hidden");
+    show(bars.length - 1);
+  });
+  box.replaceChildren(readout, svg);
+}
+
 function renderInspector(stock) {
   const panel = document.getElementById("stock-inspector");
   if (!stock) {
@@ -924,7 +983,17 @@ function renderInspector(stock) {
   const activeInQa = document.activeElement && document.activeElement.id === "ai-qa-input";
   panel.dataset.symbol = stock.symbol;
 
-  const chgCls = stock.change_pct >= 0 ? "pos" : "neg";
+  if (!stock.ready) {
+    state.chartSymbol = null;
+    panel.replaceChildren(
+      el("h2", { text: `${stock.name} (${stock.symbol})` }),
+      el("p", { class: "muted-text", text: "歷史日線尚未下載完成或上市未滿 20 個交易日，暫時無法分析。" }),
+      el("button", { type: "button", class: "btn btn-ghost", text: "移除追蹤", onclick: () => removeWatchlistSymbol(stock.symbol) }),
+    );
+    return;
+  }
+  const quote = displayQuote(stock);
+  const chgCls = signCls(quote.changePct);
   const closePrice = isFiniteNum(stock.latest_close) ? Number(stock.latest_close) : null;
   const hasRsi = isFiniteNum(stock.rsi14);
   const hasAtr = isFiniteNum(stock.atr14_pct);
@@ -937,7 +1006,7 @@ function renderInspector(stock) {
   const pctFromClose = (target) => {
     if (!closePrice || closePrice <= 0 || !isFiniteNum(target)) return "";
     const diff = ((Number(target) - closePrice) / closePrice) * 100;
-    return `距現價 ${diff >= 0 ? "+" : ""}${diff.toFixed(1)}%`;
+    return `距收盤 ${diff >= 0 ? "+" : ""}${diff.toFixed(1)}%`;
   };
 
   const rsiValueChildren = hasRsi
@@ -967,7 +1036,7 @@ function renderInspector(stock) {
   const levelsCard = hasLevels
     ? el("div", { class: "levels-card" }, [
         el("div", { class: "levels-head" }, [
-          el("span", { text: "參考價位與建議停損／停利" }),
+          el("span", { text: "參考價位" }),
           helpTipBtn("support_resistance", "了解支撐價與壓力價"),
         ]),
         el("div", { class: "levels-grid" }, [
@@ -989,7 +1058,7 @@ function renderInspector(stock) {
           ]),
           el("div", { class: "level-item" }, [
             el("span", { class: "level-label" }, [
-              el("span", { text: "建議停損價" }),
+              el("span", { text: "波動停損參考" }),
               helpTipBtn("stop_loss_profit", "了解停損價與停利價"),
             ]),
             el("strong", {
@@ -999,7 +1068,7 @@ function renderInspector(stock) {
             hasSuggestedSl ? el("span", { class: "level-meta mono", text: pctFromClose(stock.suggested_stop_loss) }) : null,
           ]),
           el("div", { class: "level-item" }, [
-            el("span", { class: "level-label", text: "建議停利價" }),
+            el("span", { class: "level-label", text: "波動停利參考" }),
             el("strong", {
               class: "level-val mono pos",
               text: hasSuggestedTp ? `${fmtMoney(stock.suggested_take_profit)} 元` : "--",
@@ -1010,30 +1079,27 @@ function renderInspector(stock) {
       ])
     : null;
 
-  const orderBtnLabel = hasSuggestedSl || hasSuggestedTp
-    ? "依建議停損／停利前往模擬下單"
-    : "前往模擬下單";
-
-  const coreNodes = [
+  const headNodes = [
     el("div", { class: "inspector-header" }, [
       el("div", {}, [
         el("span", { class: "eyebrow", text: `${stock.symbol} · ${stock.ma_trend}` }),
         el("h2", { style: "font-size: 1.2rem; margin-top: 2px;", text: stock.name }),
         el("div", { style: "margin-top: 6px;" }, [
-          el("span", { class: `tag tag-${stock.action}`, text: `建議：${stock.action_label}` }),
+          el("span", { class: `tag tag-${stock.action}`, text: `趨勢狀態：${stock.action_label}` }),
         ]),
       ]),
       el("div", { class: `inspector-price mono ${chgCls}` }, [
-        el("div", { text: `${fmtMoney(stock.latest_close)}` }),
-        el("div", {
-          style: "font-size: 0.84rem; margin-top: 2px;",
-          text: `${stock.change_pct >= 0 ? "+" : ""}${stock.change_pct}%`,
-        }),
+        el("div", { text: fmtMoney(quote.price) }),
+        el("div", { style: "font-size: 0.84rem; margin-top: 2px;", text: `${signed(quote.changePct)}%` }),
+        el("div", { class: "muted-text", style: "font-size: 0.72rem;", text: quote.label }),
       ]),
     ]),
+  ];
+  const coreNodes = [
+    el("p", { class: "muted-text", style: "margin: 10px 0 6px;", text: `以下指標依 ${stock.as_of} 收盤日線計算，盤中不會變動。` }),
     el("div", { class: "metric-grid" }, [
       el("div", { class: "metric-box" }, [
-        el("div", { class: "metric-label-row" }, [el("span", { text: "健康度評分" })]),
+        el("div", { class: "metric-label-row" }, [el("span", { text: "趨勢分數" })]),
         el("strong", { class: "mono", text: `${stock.health_score} / 100` }),
       ]),
       el("div", { class: "metric-box" }, [
@@ -1051,7 +1117,7 @@ function renderInspector(stock) {
         el("strong", { class: "mono", text: `${stock.volume_ratio}x` }),
       ]),
       el("div", { class: "metric-box" }, [
-        el("div", { class: "metric-label-row" }, [el("span", { text: "近 10 日上漲勝率" })]),
+        el("div", { class: "metric-label-row" }, [el("span", { text: "近 10 日上漲天數" })]),
         el("strong", { class: "mono", text: `${stock.win_rate_nd}%` }),
       ]),
       el("div", { class: "metric-box" }, [
@@ -1065,12 +1131,13 @@ function renderInspector(stock) {
     ]),
     levelsCard,
     el("p", { class: "rationale-box", text: stock.plain_reason }),
+    el("p", { class: "muted-text", text: "趨勢狀態只是整理過去走勢，不是買賣建議；有沒有用請看「情境與回測」。" }),
     el("div", { class: "btn-group inspector-actions" }, [
       el("button", {
         type: "button",
         class: "btn btn-primary",
-        text: orderBtnLabel,
-        onclick: () => prefillOrder(stock),
+        text: "用這檔模擬下單",
+        onclick: () => openOrderFor(stock.symbol),
       }),
       el("button", {
         type: "button",
@@ -1095,8 +1162,11 @@ function renderInspector(stock) {
   if (!coreSlot || !aiSlot) {
     coreSlot = el("div", { id: "inspector-core" });
     aiSlot = el("div", { id: "inspector-ai" });
-    panel.replaceChildren(coreSlot, aiSlot);
+    panel.replaceChildren(el("div", { id: "inspector-head" }), el("div", { id: "inspector-chart", class: "price-chart" }), coreSlot, aiSlot);
+    state.chartSymbol = null;
   }
+  document.getElementById("inspector-head").replaceChildren(...headNodes);
+  if (state.chartSymbol !== stock.symbol) loadPriceChart(stock.symbol);
   coreSlot.replaceChildren(...coreNodes);
   // 若使用者正在同一檔標的的 AI 問答欄輸入中，背景更新不打斷輸入焦點
   if (!(sameSymbol && activeInQa)) {
@@ -1156,52 +1226,48 @@ function renderAccountsBar(data) {
   }
 }
 
+function renderMarketStatus(data) {
+  const { session, index, portfolio } = data;
+  const pill = document.getElementById("session-pill");
+  pill.textContent = session.reason ? `${session.label}（${session.reason}）` : session.label;
+  pill.title = session.trade_date === session.today ? "" : `現在送出的委託屬於 ${session.trade_date}`;
+  pill.classList.toggle("is-open", session.state === "OPEN");
+  const idx = document.getElementById("index-pill");
+  idx.textContent = index ? `加權指數 ${fmtMoney(index.price)} ${signed(index.change_pct)}%` : "加權指數 --";
+  idx.className = `mono-pill ${index ? signCls(index.change_pct) : ""}`;
+  if (index) idx.title = `${index.trade_date} ${formatTaipeiTime(index.trade_time)}`;
+
+  const notices = Object.values(data.blocked);
+  const names = { realtime: "證交所即時報價", history: "歷史日線", calendar: "休市日曆" };
+  for (const [k, v] of Object.entries(data.feed_errors)) {
+    notices.push(`${names[k] || k}暫時無法更新，畫面是上次成功的資料（${v}）`);
+  }
+  if (!session.calendar_known) notices.push("尚未取得今年的證交所休市日曆，國定假日可能被誤判為交易日。");
+  const bad = portfolio.suspicious_fills;
+  if (bad.length) {
+    const eg = bad[0];
+    notices.push(
+      `此帳戶有 ${bad.length} 筆成交價不可能是真的（例如 ${eg.symbol} 以 ${eg.price} 元${eg.side === "BUY" ? "買進" : "賣出"}，但當時真實價格只在 ${eg.low}～${eg.high} 元），`
+      + "是舊版「模擬市場」留下的，損益與報酬率不準。建議到「模擬交易 → 績效曲線與帳戶設定」重設，或新建帳戶重新開始。",
+    );
+  }
+  const notice = document.getElementById("source-notice-banner");
+  notice.replaceChildren(...notices.map((t) => el("p", { text: t })));
+  notice.classList.toggle("hidden", !notices.length);
+
+  const lock = portfolio.active_lockout;
+  const banner = document.getElementById("lockout-banner");
+  banner.textContent = lock ? `冷靜保護中（暫停買進至 ${formatTaipeiShort(lock.unlock_at)}）：${lock.reason}` : "";
+  banner.classList.toggle("hidden", !lock);
+}
+
 function renderOverview(data) {
   const { portfolio, daily_report: report, stocks } = data;
   state.stocks = stocks;
   state.portfolio = portfolio || null;
-  if (data.active_source) {
-    if (state.activeSource !== data.active_source) {
-      state.activeSource = data.active_source;
-      state.aiDailyBrief = null;
-      state.aiDailyExpanded = false;
-      renderAiDailyBrief();
-    } else {
-      state.activeSource = data.active_source;
-    }
-  }
   renderAccountsBar(data);
 
-  // 資料源指示與降級提示
-  const sourceSel = document.getElementById("source-select");
-  if (data.active_source) sourceSel.value = data.active_source;
-  const dot = document.getElementById("source-dot");
-  dot.classList.toggle("mock", data.active_source === "mock");
-
-  const quotePill = document.getElementById("latest-quote-pill");
-  if (data.latest_quote_time) {
-    quotePill.textContent = `行情 ${formatTaipeiShort(data.latest_quote_time)}`;
-    quotePill.title = `最新 K 線報價時間（台北時間，休市期間維持最近一筆）：${data.latest_quote_time}`;
-  } else {
-    quotePill.textContent = report.report_date;
-    quotePill.title = `報表日期：${report.report_date}`;
-  }
-
-  const noticeBanner = document.getElementById("source-notice-banner");
-  if (data.source_notice) {
-    noticeBanner.textContent = data.source_notice;
-    noticeBanner.classList.remove("hidden");
-  } else {
-    noticeBanner.classList.add("hidden");
-  }
-
-  const banner = document.getElementById("lockout-banner");
-  if (portfolio.active_lockout) {
-    banner.textContent = `冷靜保護中（暫停買進至 ${portfolio.active_lockout.unlock_at}）：${portfolio.active_lockout.reason}`;
-    banner.classList.remove("hidden");
-  } else {
-    banner.classList.add("hidden");
-  }
+  renderMarketStatus(data);
 
   // 帳戶摘要條（含息總報酬 + 累計現金股利）
   document.getElementById("kpi-equity").textContent = `${fmtMoney(portfolio.total_equity)} 元`;
@@ -1216,22 +1282,22 @@ function renderOverview(data) {
   if (divEl) {
     divEl.textContent = `累計現金股利 ${fmtMoney(cumDivs)} 元`;
   }
-  document.getElementById("kpi-cash").textContent = `${fmtMoney(portfolio.cash_balance)} 元`;
+  document.getElementById("kpi-cash").textContent = `${fmtMoney(portfolio.available_cash)} 元`;
   const pnlEl = document.getElementById("kpi-pnl");
-  pnlEl.textContent = `${portfolio.daily_realized_pnl >= 0 ? "+" : ""}${fmtMoney(portfolio.daily_realized_pnl)} 元`;
-  pnlEl.className = `strip-value mono ${portfolio.daily_realized_pnl >= 0 ? "pos" : "neg"}`;
+  pnlEl.textContent = `${fmtMoney(portfolio.daily_realized_pnl)} 元`;
+  pnlEl.className = `strip-value mono ${signCls(portfolio.daily_realized_pnl)}`;
   document.getElementById("kpi-health").textContent = `${report.avg_health_score} / 100`;
-  document.getElementById("kpi-health-note").textContent = data.source_label || report.report_date;
+  document.getElementById("kpi-health-note").textContent = report.report_date ? `依 ${report.report_date} 收盤` : "尚無資料";
 
   // 報社盤後摘要
   document.getElementById("report-headline").textContent = report.headline;
-  document.getElementById("report-date").textContent = report.report_date;
+  document.getElementById("report-date").textContent = report.report_date || "--";
   document.getElementById("report-summary").textContent = report.summary;
   document.getElementById("report-counts").replaceChildren(
-    el("span", { class: "tag tag-HEAVY_BUY", text: `重壓 ${report.counts.HEAVY_BUY || 0}` }),
-    el("span", { class: "tag tag-ADD", text: `補倉 ${report.counts.ADD || 0}` }),
-    el("span", { class: "tag tag-HOLD", text: `繼續蹲 ${report.counts.HOLD || 0}` }),
-    el("span", { class: "tag tag-SELL", text: `拋出 ${report.counts.SELL || 0}` }),
+    el("span", { class: "tag tag-HEAVY_BUY", text: `趨勢偏多 ${report.counts.HEAVY_BUY || 0}` }),
+    el("span", { class: "tag tag-ADD", text: `多頭拉回 ${report.counts.ADD || 0}` }),
+    el("span", { class: "tag tag-HOLD", text: `方向不明 ${report.counts.HOLD || 0}` }),
+    el("span", { class: "tag tag-SELL", text: `過熱或轉弱 ${report.counts.SELL || 0}` }),
   );
 
   // 確保選中有效標的
@@ -1242,9 +1308,10 @@ function renderOverview(data) {
   const tbody = document.getElementById("watchlist-body");
   tbody.replaceChildren(
     ...stocks.map((s) => {
-      const chgCls = s.change_pct >= 0 ? "pos" : "neg";
+      const q = displayQuote(s);
+      const chgCls = signCls(q.changePct);
       const fill = el("div", { class: "health-fill" });
-      fill.style.width = `${s.health_score}%`;
+      fill.style.width = `${s.health_score || 0}%`;
 
       return el("tr", {
         class: `watch-row ${s.symbol === state.selectedSymbol ? "selected" : ""}`,
@@ -1265,18 +1332,18 @@ function renderOverview(data) {
           el("strong", { text: s.name }),
           el("div", { class: "mono muted-text", style: "font-size: 0.74rem;", text: s.symbol }),
         ]),
-        el("td", {}, [buildSparkline(s.sparkline, s.change_pct >= 0)]),
+        el("td", {}, [buildSparkline(s.sparkline, q.changePct >= 0)]),
         el("td", { class: `num ${chgCls}` }, [
-          el("div", { style: "font-weight: 600;", text: fmtMoney(s.latest_close) }),
-          el("div", { style: "font-size: 0.76rem;", text: `${s.change_pct >= 0 ? "+" : ""}${s.change_pct}%` }),
+          el("div", { style: "font-weight: 600;", text: q.price === null ? "--" : fmtMoney(q.price) }),
+          el("div", { style: "font-size: 0.76rem;", text: q.price === null ? "" : `${signed(q.changePct)}%` }),
         ]),
         el("td", { class: "num" }, [
           el("div", { class: "health-mini" }, [
             el("div", { class: "health-track" }, [fill]),
-            el("span", { text: `${s.health_score}` }),
+            el("span", { text: `${s.health_score ?? "--"}` }),
           ]),
         ]),
-        el("td", {}, [el("span", { class: `tag tag-${s.action}`, text: s.action_label })]),
+        el("td", {}, [el("span", { class: `tag tag-${s.action || "neutral"}`, text: s.action_label || "資料準備中" })]),
         el("td", {}, [
           el("button", {
             type: "button",
@@ -1295,7 +1362,6 @@ function renderOverview(data) {
   renderInspector(stocks.find((s) => s.symbol === state.selectedSymbol) || null);
   syncSymbolSelects(stocks);
   renderPortfolioTables(portfolio);
-  updateOrderRiskPreview();
 }
 
 function syncSymbolSelects(stocks) {
@@ -1305,422 +1371,159 @@ function syncSymbolSelects(stocks) {
   const nextKeys = stocks.map((s) => s.symbol).join(",");
   if (document.activeElement !== forecastSel || forecastKeys !== nextKeys) {
     forecastSel.replaceChildren(
-      ...stocks.map((s) => el("option", { value: s.symbol, text: `${s.name} (${s.symbol}) · ${s.latest_close} 元` })),
+      ...stocks.map((s) => el("option", { value: s.symbol, text: `${s.name} (${s.symbol}) ` })),
     );
     if (curForecast && stocks.some((s) => s.symbol === curForecast)) {
       forecastSel.value = curForecast;
     }
   }
-
-  // 若目前模擬交易下拉為核心自選清單，同步更新選項
-  const catSel = document.getElementById("order-category");
-  if (!catSel.options.length) {
-    populateOrderCategories();
-  } else if (catSel.value === "__watchlist__") {
-    renderOrderSymbolOptionsFromWatchlist();
-  }
 }
 
-function renderOrderSymbolOptionsFromWatchlist(preferredSymbol = null) {
-  const orderSel = document.getElementById("order-symbol");
-  const curOrder = preferredSymbol || orderSel.value;
-  const existingKeys = [...orderSel.options].map((o) => o.value).join(",");
-  const nextKeys = state.stocks.map((s) => s.symbol).join(",");
-  if (preferredSymbol || document.activeElement !== orderSel || existingKeys !== nextKeys) {
-    orderSel.replaceChildren(
-      ...state.stocks.map((s) => el("option", { value: s.symbol, text: `${s.symbol} · ${s.name} (${s.latest_close} 元)` })),
-    );
-    if (curOrder && state.stocks.some((s) => s.symbol === curOrder)) {
-      orderSel.value = curOrder;
-    }
-  }
-  const priceInput = document.getElementById("order-price");
-  if (!priceInput.value || preferredSymbol) {
-    prefillPriceForSelected();
-  } else {
-    // 唯讀最新市價隨行情同步，但不覆蓋使用者手動填好的停損／停利價
-    syncReadonlyMarketPriceOnly();
-  }
+const ORDER_FIELD = (id) => document.getElementById(id);
+
+/** 選定下單標的：向證交所確認代碼並取得即時五檔。 */
+async function pickOrderSymbol(raw) {
+  const box = ORDER_FIELD("order-quote");
+  if (!raw.trim()) return;
+  box.replaceChildren(el("p", { class: "muted-text", text: "正在向證交所查詢..." }));
+  const changed = await loadOrderQuote(raw);
+  if (!changed) return;
+  const q = state.orderQuote;
+  ORDER_FIELD("order-symbol-input").value = `${q.symbol} - ${q.name}`;
+  ORDER_FIELD("order-limit").value = q.price ?? "";
+  ORDER_FIELD("order-sl").value = q.suggested_stop_loss && q.suggested_stop_loss < q.price ? q.suggested_stop_loss : "";
+  ORDER_FIELD("order-tp").value = "";
+  scheduleOrderPreview();
 }
 
-function populateOrderCategories(preferredCategoryKey = null) {
-  const groupVal = document.getElementById("order-group").value;
-  const catSel = document.getElementById("order-category");
-  const prevCat = preferredCategoryKey || catSel.value;
-  catSel.replaceChildren();
-
-  if (groupVal === "" || groupVal === "__watchlist__") {
-    catSel.appendChild(el("option", { value: "__watchlist__", text: `核心自選清單 (${state.stocks.length} 檔)` }));
+async function loadOrderQuote(raw) {
+  const res = await api(`/api/quote?symbol=${encodeURIComponent(raw)}`);
+  if (!res.ok) {
+    state.orderQuote = null;
+    state.orderSymbol = null;
+    ORDER_FIELD("order-quote").replaceChildren(el("p", { class: "risk-note risk-note-danger", text: res.data.error }));
+    scheduleOrderPreview();
+    return false;
   }
-
-  if (groupVal !== "__watchlist__") {
-    const filtered = groupVal
-      ? state.allClasses.filter((c) => c.group_type === groupVal)
-      : state.allClasses;
-
-    const byGroup = new Map();
-    for (const c of filtered) {
-      if (!byGroup.has(c.group_type)) byGroup.set(c.group_type, []);
-      byGroup.get(c.group_type).push(c);
-    }
-
-    for (const [grpName, items] of byGroup.entries()) {
-      const og = el("optgroup", { label: grpName });
-      for (const c of items) {
-        og.appendChild(el("option", { value: c.category_key, text: `${c.name} (${c.stock_count} 檔)` }));
-      }
-      catSel.appendChild(og);
-    }
-  }
-
-  if (prevCat && [...catSel.options].some((o) => o.value === prevCat)) {
-    catSel.value = prevCat;
-  }
-  loadOrderSymbolsForCategory();
-}
-
-async function loadOrderSymbolsForCategory(preferredSymbol = null) {
-  const catKey = document.getElementById("order-category").value;
-  if (!catKey || catKey === "__watchlist__") {
-    state.orderClassQuotes = [];
-    renderOrderSymbolOptionsFromWatchlist(preferredSymbol);
-    return;
-  }
-
-  const res = await api(`/api/classes/${encodeURIComponent(catKey)}/quotes`);
-  if (!res.ok) return;
-  const quotes = (res.data.quotes || []).filter((q) => q.price !== null && q.price > 0);
-  state.orderClassQuotes = quotes;
-
-  const orderSel = document.getElementById("order-symbol");
-  const prevSym = preferredSymbol || orderSel.value;
-  if (!quotes.length) {
-    orderSel.replaceChildren(el("option", { value: "", text: "此類別尚無有效報價" }));
-    return;
-  }
-
-  orderSel.replaceChildren(
-    ...quotes.map((q) =>
-      el("option", {
-        value: q.symbol,
-        text: `${q.symbol} · ${q.symbol_name} (${fmtMoney(q.price)} 元)`,
-      }),
-    ),
+  const q = res.data;
+  state.orderQuote = q;
+  state.orderSymbol = q.symbol;
+  const level = ([price, size]) => el("li", {}, [
+    el("strong", { class: `mono ${signCls(price - q.prev_close)}`, text: fmtMoney(price) }),
+    el("span", { class: "mono muted-text", text: `${fmtMoney(size / 1000)} 張` }),
+  ]);
+  const side = (title, rows) => el("div", {}, [
+    el("span", { class: "muted-text", text: title }),
+    rows.length ? el("ol", {}, rows.map(level)) : el("p", { class: "muted-text", text: "目前無掛單" }),
+  ]);
+  ORDER_FIELD("order-quote").replaceChildren(
+    el("div", { class: "quote-head" }, [
+      el("strong", { text: `${q.name} (${q.symbol})` }),
+      el("strong", { class: `mono ${signCls(q.change_pct)}`, text: `${fmtMoney(q.price)} 元 ${signed(q.change_pct)}%` }),
+    ]),
+    el("p", { class: "field-hint mono", text: `${q.traded ? "" : "今日尚未成交，顯示昨收 · "}${q.trade_date} ${formatTaipeiTime(q.trade_time)} · 漲停 ${q.limit_up ?? "無"} / 跌停 ${q.limit_down ?? "無"}` }),
+    el("div", { class: "quote-levels" }, [side("買方出價", q.bids), side("賣方出價", q.asks)]),
   );
-  if (prevSym && quotes.some((q) => q.symbol === prevSym)) {
-    orderSel.value = prevSym;
-  }
-  prefillPriceForSelected();
+  return true;
+}
+
+function setSegment(inputId, value, buttons) {
+  ORDER_FIELD(inputId).value = value;
+  for (const [id, val, cls] of buttons) ORDER_FIELD(id).classList.toggle(cls, val === value);
 }
 
 function setOrderSide(side) {
-  const normalized = side === "SELL" ? "SELL" : "BUY";
-  document.getElementById("order-side").value = normalized;
-  document.getElementById("side-buy-btn").classList.toggle("active-buy", normalized === "BUY");
-  document.getElementById("side-sell-btn").classList.toggle("active-sell", normalized === "SELL");
-  updateOrderRiskPreview();
+  setSegment("order-side", side, [["side-buy-btn", "BUY", "active-buy"], ["side-sell-btn", "SELL", "active-sell"]]);
+  ORDER_FIELD("order-exits").classList.toggle("hidden", side === "SELL");
+  scheduleOrderPreview();
+}
+
+function setPriceType(type) {
+  setSegment("order-price-type", type, [["price-market-btn", "MARKET", "active-mode"], ["price-limit-btn", "LIMIT", "active-mode"]]);
+  ORDER_FIELD("order-limit").classList.toggle("hidden", type !== "LIMIT");
+  scheduleOrderPreview();
 }
 
 function setLotMode(mode) {
-  const normalized = mode === "lot" ? "lot" : "odd";
-  const prevMode = document.getElementById("order-lot-mode").value;
-  document.getElementById("order-lot-mode").value = normalized;
-  document.getElementById("lot-mode-lot").classList.toggle("active-mode", normalized === "lot");
-  document.getElementById("lot-mode-odd").classList.toggle("active-mode", normalized === "odd");
-
-  const qtyInput = document.getElementById("order-qty");
-  const qtyLabel = document.getElementById("order-qty-label");
-  if (normalized === "lot") {
-    qtyLabel.textContent = "委託張數（1張 = 1,000股）";
-    qtyInput.removeAttribute("max");
-    if (prevMode !== "lot") qtyInput.value = "1";
-  } else {
-    qtyLabel.textContent = "委託股數（零股 1~999）";
-    qtyInput.setAttribute("max", "999");
-    if (prevMode !== "odd" || Number(qtyInput.value) > 999) qtyInput.value = "100";
-  }
-  updateOrderRiskPreview();
+  const changed = ORDER_FIELD("order-lot-mode").value !== mode;
+  setSegment("order-lot-mode", mode, [["lot-mode-lot", "lot", "active-mode"], ["lot-mode-odd", "odd", "active-mode"]]);
+  const qty = ORDER_FIELD("order-qty");
+  ORDER_FIELD("order-qty-label").textContent = mode === "lot" ? "委託張數（1 張 = 1,000 股）" : "委託股數（零股 1~999）";
+  if (mode === "lot") qty.removeAttribute("max");
+  else qty.setAttribute("max", "999");
+  if (changed) qty.value = mode === "lot" ? "1" : "10";
+  scheduleOrderPreview();
 }
 
-function getOrderActualShares() {
-  const lotMode = document.getElementById("order-lot-mode")?.value || "odd";
-  const rawQty = Math.floor(Number(document.getElementById("order-qty").value));
-  if (!Number.isFinite(rawQty) || rawQty <= 0) return { lotMode, rawQty: 0, shares: 0 };
+function buildOrderPayload() {
+  const lots = ORDER_FIELD("order-lot-mode").value === "lot";
   return {
-    lotMode,
-    rawQty,
-    shares: lotMode === "lot" ? rawQty * 1000 : rawQty,
+    account_id: state.accountId,
+    symbol: state.orderSymbol,
+    side: ORDER_FIELD("order-side").value,
+    quantity: Number(ORDER_FIELD("order-qty").value) * (lots ? 1000 : 1),
+    price_type: ORDER_FIELD("order-price-type").value,
+    limit_price: ORDER_FIELD("order-limit").value || null,
+    stop_loss_price: ORDER_FIELD("order-sl").value || null,
+    take_profit_price: ORDER_FIELD("order-tp").value || null,
   };
 }
 
-function findCurrentSymbolMarketPrice() {
-  const sym = document.getElementById("order-symbol").value;
-  const catKey = document.getElementById("order-category").value;
-  let price = null;
-  let stockMeta = null;
-  if (catKey && catKey !== "__watchlist__") {
-    const foundCls = state.orderClassQuotes.find((q) => q.symbol === sym);
-    if (foundCls) price = Number(foundCls.price);
-  }
-  const foundWatch = state.stocks.find((s) => s.symbol === sym);
-  if (foundWatch) {
-    stockMeta = foundWatch;
-    if (price === null) price = Number(foundWatch.latest_close);
-  }
-  return { price, stockMeta };
-}
-
-function syncReadonlyMarketPriceOnly() {
-  const { price } = findCurrentSymbolMarketPrice();
-  if (price !== null && price > 0) {
-    document.getElementById("order-price").value = price;
-  }
-  updateOrderRiskPreview();
-}
-
-function prefillPriceForSelected() {
-  const { price, stockMeta } = findCurrentSymbolMarketPrice();
-  if (price !== null && price > 0) {
-    document.getElementById("order-price").value = price;
-    const slVal = stockMeta && isFiniteNum(stockMeta.suggested_stop_loss) && Number(stockMeta.suggested_stop_loss) > 0
-      ? Number(stockMeta.suggested_stop_loss)
-      : price * 0.95;
-    const tpVal = stockMeta && isFiniteNum(stockMeta.suggested_take_profit) && Number(stockMeta.suggested_take_profit) > 0
-      ? Number(stockMeta.suggested_take_profit)
-      : price * 1.1;
-    document.getElementById("order-sl").value = slVal.toFixed(2);
-    document.getElementById("order-tp").value = tpVal.toFixed(2);
-  }
-  updateOrderRiskPreview();
-}
-
-function prefillOrder(stock) {
-  document.getElementById("order-group").value = "__watchlist__";
-  populateOrderCategories("__watchlist__");
-  document.getElementById("order-symbol").value = stock.symbol;
-  setOrderSide(stock.action === "SELL" ? "SELL" : "BUY");
-  prefillPriceForSelected();
-  if (isFiniteNum(stock.latest_close) && Number(stock.latest_close) > 0) {
-    const price = Number(stock.latest_close);
-    document.getElementById("order-price").value = price;
-    document.getElementById("order-sl").value = (
-      isFiniteNum(stock.suggested_stop_loss) && Number(stock.suggested_stop_loss) > 0
-        ? Number(stock.suggested_stop_loss)
-        : price * 0.95
-    ).toFixed(2);
-    document.getElementById("order-tp").value = (
-      isFiniteNum(stock.suggested_take_profit) && Number(stock.suggested_take_profit) > 0
-        ? Number(stock.suggested_take_profit)
-        : price * 1.1
-    ).toFixed(2);
-  }
-  updateOrderRiskPreview();
-  switchTab("tab-trade");
-  switchTradeSubtab("subtab-order");
-}
-
-function updateOrderRiskPreview() {
-  const box = document.getElementById("order-risk-preview");
-  if (!box) return;
-
-  const side = document.getElementById("order-side").value || "BUY";
-  const symbol = document.getElementById("order-symbol").value || "";
-  const { lotMode, rawQty, shares } = getOrderActualShares();
-  const price = Number(document.getElementById("order-price").value);
-  const slRaw = document.getElementById("order-sl").value.trim();
-  const tpRaw = document.getElementById("order-tp").value.trim();
-  const sl = slRaw !== "" ? Number(slRaw) : null;
-  const tp = tpRaw !== "" ? Number(tpRaw) : null;
-
-  const qtyHint = document.getElementById("order-qty-hint");
-  if (qtyHint) {
-    if (shares <= 0) qtyHint.textContent = "請輸入大於 0 的整數";
-    else if (lotMode === "lot") qtyHint.textContent = `換算：${fmtMoney(shares)} 股（${rawQty} 張）`;
-    else qtyHint.textContent = `零股實際股數：${fmtMoney(shares)} 股`;
-  }
-
-  const oddOverflow = lotMode === "odd" && rawQty > 999;
-  const validOrder = shares > 0 && !oddOverflow && Number.isFinite(price) && price > 0;
-  const costs = validOrder ? calcTwCosts(symbol, side, shares, price) : null;
-  const orderValue = costs ? costs.notional : 0;
-  const totalEquity = state.portfolio && isFiniteNum(state.portfolio.total_equity)
-    ? Number(state.portfolio.total_equity)
-    : 0;
-  const cashBalance = state.portfolio && isFiniteNum(state.portfolio.cash_balance)
-    ? Number(state.portfolio.cash_balance)
-    : null;
-  const allocPct = totalEquity > 0 && validOrder ? (orderValue / totalEquity) * 100 : null;
-  const { feeDiscount } = getAccountFeeConfig();
-  const taxRateLabel = isEtfSymbol(symbol) ? "ETF 0.1%" : "個股 0.3%";
-
-  let existingValue = 0;
-  if (state.portfolio && Array.isArray(state.portfolio.positions) && symbol) {
-    const pos = state.portfolio.positions.find((p) => p.symbol === symbol);
-    if (pos && isFiniteNum(pos.quantity) && isFiniteNum(pos.current_price)) {
-      existingValue = Number(pos.quantity) * Number(pos.current_price);
-    }
-  }
-  const combinedPct = totalEquity > 0 && validOrder ? ((existingValue + orderValue) / totalEquity) * 100 : null;
-
-  const notes = [];
-  let stateClass = "";
-
-  if (!validOrder) {
-    box.className = "risk-preview";
-    box.replaceChildren(
-      el("div", { class: "risk-preview-head" }, [
-        el("span", { text: "下單前即時風險與費稅試算" }),
-        helpTipBtn("tw_trade_costs", "了解手續費、證交稅與單標上限"),
-      ]),
-      el("p", {
-        class: `risk-note ${oddOverflow ? "risk-note-warn" : "risk-note-ok"}`,
-        text: oddOverflow
-          ? "零股模式限輸入 1～999 股，若要買 1,000 股以上請切換為「整張」。"
-          : "請選擇標的並輸入有效數量，系統會即時試算費稅、佔比與含費稅最大虧損。",
-      }),
-    );
+/** 費稅、風控與成交價一律由伺服器試算，畫面不另外算一套，避免兩邊不一致。 */
+function scheduleOrderPreview() {
+  clearTimeout(state.previewTimer);
+  ORDER_FIELD("order-submit").disabled = true;
+  if (!state.orderSymbol) {
+    ORDER_FIELD("order-risk-preview").replaceChildren(el("p", { class: "muted-text", text: "選好股票後，這裡會試算成交價、費稅與最大虧損。" }));
     return;
   }
+  state.previewTimer = setTimeout(refreshOrderPreview, 350);
+}
 
-  let lossDisplay = "--";
-  let lossSubCls = "";
-  let feeTaxSummary = "";
-
-  if (side === "BUY") {
-    const estSellAtNow = calcTwCosts(symbol, "SELL", shares, price);
-    feeTaxSummary = `買手續費 ${fmtMoney(costs.fee)} 元（${formatDiscountZh(feeDiscount)}）｜ 賣出預估稅 ${fmtMoney(estSellAtNow.tax)} 元（${taxRateLabel}）`;
-
-    const overSingle = allocPct !== null && allocPct > 20;
-    const overCombined = !overSingle && existingValue > 0 && combinedPct !== null && combinedPct > 20;
-    if (overSingle) {
-      stateClass = "risk-state-danger";
-      notes.push({
-        cls: "risk-note-danger",
-        text: "超過單標 20% 安全線，送單時會被風控攔截",
-      });
-    } else if (overCombined) {
-      stateClass = "risk-state-danger";
-      notes.push({
-        cls: "risk-note-danger",
-        text: `加上既有持倉後達 ${combinedPct.toFixed(1)}%，超過單標 20% 安全線，送單時會被風控攔截`,
-      });
-    }
-
-    const totalCashNeeded = orderValue + costs.fee;
-    if (cashBalance !== null && totalCashNeeded > cashBalance) {
-      stateClass = "risk-state-danger";
-      notes.push({
-        cls: "risk-note-danger",
-        text: `委託金額加手續費（${fmtMoney(totalCashNeeded)} 元）超過可用現金（${fmtMoney(cashBalance)} 元）`,
-      });
-    }
-
-    if (sl === null || !Number.isFinite(sl) || sl <= 0) {
-      const rt = estimateRoundtripLoss(symbol, shares, price, null);
-      lossDisplay = `-${fmtMoney(rt.netMaxLoss)} 元（未設停損）`;
-      lossSubCls = "risk-note-warn";
-      if (!stateClass) stateClass = "risk-state-warn";
-      notes.push({
-        cls: "risk-note-warn",
-        text: `尚未設定停損價，建議至少設在買價 -5%（約 ${(price * 0.95).toFixed(2)} 元）`,
-      });
-    } else if (sl >= price) {
-      lossDisplay = "設定無效";
-      lossSubCls = "risk-note-warn";
-      if (!stateClass) stateClass = "risk-state-warn";
-      notes.push({
-        cls: "risk-note-warn",
-        text: `停損價需低於最新市價（${fmtMoney(price)} 元）才能發揮止損保護`,
-      });
-    } else {
-      const rt = estimateRoundtripLoss(symbol, shares, price, sl);
-      const slDistPct = ((price - sl) / price) * 100;
-      lossDisplay = `-${fmtMoney(rt.netMaxLoss)} 元（含費稅）`;
-      notes.push({
-        cls: "risk-note-ok",
-        text: `停損價差 -${fmtMoney(rt.priceLoss)} 元（-${slDistPct.toFixed(1)}%）＋ 買賣預估費稅 ${fmtMoney(rt.buyFee + rt.estSellFee + rt.estSellTax)} 元`,
-      });
-      if (slDistPct > 15) {
-        if (!stateClass) stateClass = "risk-state-warn";
-        notes.push({
-          cls: "risk-note-warn",
-          text: `停損距離達 ${slDistPct.toFixed(1)}%（超過 15%），空間偏寬恐失去風險保護意義`,
-        });
-      }
-      if (tp !== null && Number.isFinite(tp) && tp > price) {
-        const sellAtTp = calcTwCosts(symbol, "SELL", shares, tp);
-        const netGain = (tp - price) * shares - costs.fee - sellAtTp.fee - sellAtTp.tax;
-        const rr = rt.netMaxLoss > 0 ? netGain / rt.netMaxLoss : 0;
-        notes.push({
-          cls: "risk-note-ok",
-          text: `若達停利預估淨賺 ${netGain >= 0 ? "+" : ""}${fmtMoney(netGain)} 元（含費稅賺賠比 ${rr.toFixed(1)} : 1）`,
-        });
-      }
-    }
-
-    if (!notes.length) {
-      notes.push({
-        cls: "risk-note-ok",
-        text: "單標配置在 20% 安全線內且已設停損，可點擊下方按鈕進行風控預覽。",
-      });
-    }
-  } else {
-    feeTaxSummary = `賣手續費 ${fmtMoney(costs.fee)} 元（${formatDiscountZh(feeDiscount)}）｜ 證交稅 ${fmtMoney(costs.tax)} 元（${taxRateLabel}）`;
-    lossDisplay = `實拿 ${fmtMoney(costs.netCashDelta)} 元`;
-    notes.push({
-      cls: "risk-note-ok",
-      text: "賣出將減少持倉並扣除手續費與證交稅後入帳現金（不受 20% 上限與冷靜鎖限制）。",
-    });
+async function refreshOrderPreview() {
+  const seq = ++state.previewSeq;
+  const payload = buildOrderPayload();
+  const res = await api("/api/orders/preview", { method: "POST", body: JSON.stringify(payload) });
+  if (seq !== state.previewSeq) return;
+  const box = ORDER_FIELD("order-risk-preview");
+  if (!res.ok) {
+    box.className = "risk-preview risk-state-danger";
+    box.replaceChildren(el("p", { class: "risk-note risk-note-danger", text: res.data.error }));
+    return;
   }
-
-  const barFill = el("div", {
-    class: `risk-bar-fill${side === "BUY" && ((allocPct !== null && allocPct > 20) || (combinedPct !== null && combinedPct > 20)) ? " over-limit" : ""}`,
-  });
-  const barPct = allocPct !== null ? Math.min(100, (allocPct / 25) * 100) : 0;
-  barFill.style.width = `${barPct.toFixed(1)}%`;
-
-  box.className = `risk-preview${stateClass ? ` ${stateClass}` : ""}`;
+  const { requires_confirmation: passed, reasons, estimate: est } = res.data;
+  const buy = payload.side === "BUY";
+  const equity = state.portfolio ? Number(state.portfolio.total_equity) : 0;
+  const metric = (label, value) => el("div", { class: "risk-metric" }, [el("span", { text: label }), el("strong", { class: "mono", text: value })]);
+  box.className = `risk-preview${passed ? "" : " risk-state-danger"}`;
   box.replaceChildren(
-    el("div", { class: "risk-preview-head" }, [
-      el("span", { text: "下單前即時風險與費稅試算" }),
-      helpTipBtn("tw_trade_costs", "了解台股費稅與單標上限"),
-    ]),
-    el("div", { class: "risk-preview-grid" }, [
-      el("div", { class: "risk-metric" }, [
-        el("span", { text: "委託金額 / 佔總資產" }),
-        el("strong", {
-          class: `mono${side === "BUY" && allocPct !== null && allocPct > 20 ? " pos" : ""}`,
-          text: allocPct !== null
-            ? `${fmtMoney(orderValue)} 元 (${allocPct.toFixed(1)}%)`
-            : `${fmtMoney(orderValue)} 元`,
-        }),
+    ...(est ? [
+      el("div", { class: "risk-preview-grid" }, [
+        metric(est.immediate ? "預估成交均價" : "參考價（尚未成交）", `${fmtMoney(est.est_price)} 元`),
+        metric(buy ? "金額 / 佔總資產" : "成交金額", `${fmtMoney(est.notional)} 元${buy && equity ? ` (${((est.notional / equity) * 100).toFixed(1)}%)` : ""}`),
+        metric("手續費 / 證交稅", `${fmtMoney(est.fee)} / ${fmtMoney(est.tax)} 元`),
+        metric(buy ? "最大可能虧損（含費稅）" : "扣費稅後入帳", `${fmtMoney(buy ? est.max_loss : est.net_cash_delta)} 元`),
       ]),
-      el("div", { class: "risk-metric" }, [
-        el("span", { text: side === "BUY" ? "含費稅最大可能虧損" : "扣除費稅預估實拿" }),
-        el("strong", { class: `mono ${lossSubCls}`, text: lossDisplay }),
-      ]),
-    ]),
-    el("div", { class: "field-hint mono", text: feeTaxSummary }),
-    side === "BUY" && allocPct !== null ? el("div", { class: "risk-bar-track" }, [barFill]) : null,
-    el(
-      "div",
-      { class: "risk-notes" },
-      notes.map((n) => el("p", { class: `risk-note ${n.cls}`, text: n.text })),
-    ),
+    ] : []),
+    el("div", { class: "risk-notes" }, reasons.map((t) => el("p", { class: `risk-note ${passed ? "risk-note-ok" : "risk-note-danger"}`, text: t }))),
   );
+  ORDER_FIELD("order-submit").disabled = !passed;
+}
+
+function openOrderFor(symbol, side = "BUY") {
+  switchTab("tab-trade");
+  switchTradeSubtab("subtab-order");
+  setOrderSide(side);
+  ORDER_FIELD("order-symbol-input").value = symbol;
+  return pickOrderSymbol(symbol);
 }
 
 async function removeWatchlistSymbol(symbol) {
   const fb = document.getElementById("watchlist-feedback");
   const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: "DELETE" });
   if (res.ok) {
-    fb.textContent = `已從核心追蹤移除 ${symbol}。`;
-    if (Number(state.accountId) !== 1) {
-      await loadOverview();
-    } else {
-      renderOverview(res.data);
-    }
-    await loadRealityCheck();
+    fb.textContent = `已移除 ${symbol}。`;
+    await loadOverview();
   } else {
     fb.textContent = res.data.error || "移除失敗";
   }
@@ -1730,35 +1533,42 @@ function renderPortfolioTables(portfolio) {
   const posBody = document.getElementById("positions-body");
   if (!portfolio.positions.length) {
     posBody.replaceChildren(
-      el("tr", {}, [el("td", { colspan: "5", class: "muted-text", text: "目前尚無模擬持倉，可於左側試著買進第一筆。" })]),
+      el("tr", {}, [el("td", { colspan: "5", class: "muted-text", text: "目前沒有持股。" })]),
     );
-  } else {
+  } else if (!posBody.contains(document.activeElement)) {
     posBody.replaceChildren(
       ...portfolio.positions.map((p) => {
-        const qtyNum = Number(p.quantity || 0);
-        const qtyText = qtyNum >= 1000 && qtyNum % 1000 === 0
-          ? `${fmtMoney(qtyNum)} (${qtyNum / 1000}張)`
-          : `${fmtMoney(qtyNum)}`;
-        const netUnrealized = isFiniteNum(p.net_unrealized_pnl) ? Number(p.net_unrealized_pnl) : Number(p.unrealized_pnl || 0);
-        const netPct = isFiniteNum(p.net_unrealized_pct) ? Number(p.net_unrealized_pct) : Number(p.unrealized_pct || 0);
-        const splitText = typeof p.split_notice === "string"
-          ? p.split_notice
-          : (p.split_notice
-              ? (p.split_notice.message || `除權提醒：${p.split_notice.ex_date || ""} (${p.split_notice.ratio_text || ""})`)
-              : "");
-
+        const lots = p.quantity >= 1000 && p.quantity % 1000 === 0 ? ` (${p.quantity / 1000}張)` : "";
+        const exit = (label, value) => el("input", {
+          class: "mono exit-input", type: "number", min: "0.01", step: "any", placeholder: label, "aria-label": `${p.name} ${label}`, value: value ?? "",
+        });
+        const sl = exit("停損", p.stop_loss_price);
+        const tp = exit("停利", p.take_profit_price);
         return el("tr", {}, [
           el("td", { class: "wrap-cell" }, [
             el("div", { text: `${p.name} (${p.symbol})` }),
-            splitText ? el("span", { class: "pos-split-note", text: splitText }) : null,
+            el("button", { type: "button", class: "btn btn-ghost btn-sm", text: "賣出", onclick: () => sellPosition(p) }),
           ]),
-          el("td", { class: "num", text: qtyText }),
-          el("td", { class: "num", text: `${fmtMoney(p.avg_cost)} / ${fmtMoney(p.current_price)}` }),
+          el("td", { class: "num", text: `${fmtMoney(p.quantity)}${lots}` }),
+          el("td", { class: "num", text: `${fmtMoney(p.avg_cost)} / ${p.price_known ? fmtMoney(p.current_price) : "尚無報價"}` }),
           el("td", {
-            class: `num ${netUnrealized >= 0 ? "pos" : "neg"}`,
-            text: `${netUnrealized >= 0 ? "+" : ""}${fmtMoney(netUnrealized)} (${netPct >= 0 ? "+" : ""}${netPct}%)`,
+            class: `num ${signCls(p.net_unrealized_pnl)}`,
+            text: `${signedMoney(p.net_unrealized_pnl)} (${signed(p.net_unrealized_pct)}%)`,
           }),
-          el("td", { class: "num", text: `${p.stop_loss_price ?? "--"} / ${p.take_profit_price ?? "--"}` }),
+          el("td", { class: "num" }, [
+            el("div", { class: "exit-edit" }, [sl, tp, el("button", {
+              type: "button", class: "btn btn-ghost btn-sm", text: "儲存",
+              onclick: async (ev) => {
+                ev.target.blur();
+                const res = await api(`/api/positions/${encodeURIComponent(p.symbol)}`, {
+                  method: "PUT",
+                  body: JSON.stringify({ account_id: state.accountId, stop_loss_price: sl.value || null, take_profit_price: tp.value || null }),
+                });
+                ORDER_FIELD("order-feedback").textContent = res.ok ? `已更新 ${p.name} 的停損／停利價。` : res.data.error;
+                if (res.ok) await loadOverview();
+              },
+            })]),
+          ]),
         ]);
       }),
     );
@@ -1778,13 +1588,12 @@ function renderPortfolioTables(portfolio) {
         const rpnl = hasRealized ? Number(o.realized_pnl) : null;
         const tags = parseMindsetTags(o.mindset_tags);
         const noteText = String(o.journal_note || "").trim();
-        const orderId = o.order_id ?? o.id;
 
         return el("tr", {}, [
           el("td", { class: "mono", title: o.created_at, text: formatTaipeiShort(o.created_at) || o.created_at }),
-          el("td", { class: "mono", text: o.symbol }),
-          el("td", { text: `${o.side === "BUY" ? "買進" : "賣出"}` }),
-          el("td", { class: "num", text: `${fmtMoney(o.quantity)} × ${fmtMoney(o.price)}` }),
+          el("td", {}, [el("div", { text: o.name }), el("div", { class: "mono muted-text", style: "font-size: 0.74rem;", text: o.symbol })]),
+          el("td", { text: `${o.side === "BUY" ? "買進" : "賣出"}${{ STOP_LOSS: "（停損）", TAKE_PROFIT: "（停利）" }[o.order_type] || ""}` }),
+          el("td", { class: "num", text: `${fmtMoney(o.quantity)} × ${o.price === null ? (o.limit_price === null ? "市價" : `限 ${fmtMoney(o.limit_price)}`) : fmtMoney(o.price)}` }),
           el("td", { class: "num", text: `${fmtMoney(feeVal)} / ${fmtMoney(taxVal)}` }),
           el("td", {
             class: `num ${hasRealized ? (rpnl >= 0 ? "pos" : "neg") : "muted-text"}`,
@@ -1792,7 +1601,7 @@ function renderPortfolioTables(portfolio) {
           }),
           el("td", { class: "wrap-cell" }, [
             el("div", {}, [
-              el("span", { class: `tag tag-${o.status}`, text: o.status }),
+              el("span", { class: `tag tag-${o.status}`, text: ORDER_STATUS[o.status] || o.status }),
               o.reject_reason ? el("span", { text: ` ${o.reject_reason}` }) : null,
             ]),
             tags.length
@@ -1811,14 +1620,18 @@ function renderPortfolioTables(portfolio) {
             noteText ? el("div", { class: "blotter-note", text: `筆記：${noteText}` }) : null,
           ]),
           el("td", {}, [
-            orderId
+            o.status === "PENDING"
               ? el("button", {
                   type: "button",
-                  class: "btn btn-ghost btn-sm",
-                  text: "編輯筆記",
-                  onclick: () => openJournalModal(o),
+                  class: "btn btn-danger-ghost btn-sm",
+                  text: "取消委託",
+                  onclick: async () => {
+                    const res = await api(`/api/orders/${o.id}/cancel`, { method: "POST" });
+                    ORDER_FIELD("order-feedback").textContent = res.ok ? `已取消委託 #${o.id}。` : res.data.error;
+                    await loadOverview();
+                  },
                 })
-              : el("span", { class: "muted-text", text: "--" }),
+              : el("button", { type: "button", class: "btn btn-ghost btn-sm", text: "編輯筆記", onclick: () => openJournalModal(o) }),
           ]),
         ]);
       }),
@@ -1826,12 +1639,17 @@ function renderPortfolioTables(portfolio) {
   }
 }
 
+const ORDER_STATUS = { PENDING: "等待成交", FILLED: "已成交", CANCELLED: "已取消", EXPIRED: "已失效", REJECTED: "未通過", LOCKED: "冷靜鎖" };
+
+async function sellPosition(p) {
+  setLotMode(p.quantity >= 1000 ? "lot" : "odd");
+  ORDER_FIELD("order-qty").value = p.quantity >= 1000 ? Math.floor(p.quantity / 1000) : p.quantity;
+  await openOrderFor(p.symbol, "SELL");
+}
+
 const JOB_LABELS = {
-  fetch_pre_market: "盤前行情抓取",
-  fetch_intraday: "盤中定時更新",
-  fetch_post_market: "盤後完整抓取",
-  run_strategy_analysis: "策略健康度評分",
-  generate_daily_report: "產出小白日報",
+  fetch_pre_market: "盤前更新（日線、除權息）",
+  fetch_post_market: "盤後更新（日線、資產快照）",
   sync_yahoo_classes: "台股全類別同步",
 };
 
@@ -2055,7 +1873,7 @@ function renderSchedules(data) {
     logsBody.replaceChildren(
       ...data.logs.map((l) =>
         el("tr", {}, [
-          el("td", { class: "mono", text: l.started_at }),
+          el("td", { class: "mono", text: formatTaipeiShort(l.started_at) }),
           el("td", { text: JOB_LABELS[l.job_name] || l.job_name }),
           el("td", { text: l.trigger_type === "manual" ? "手動重跑" : "定時排程" }),
           el("td", {}, [el("span", { class: `tag tag-${l.status}`, text: STATUS_LABELS[l.status] || l.status })]),
@@ -2100,7 +1918,7 @@ async function loadPerformance() {
   renderPerformance(res.data);
 }
 
-function buildPerformanceChart(snapshots) {
+function buildPerformanceChart(snapshots, label = "我的含息總報酬與 0050 同期報酬比較折線圖") {
   const svgNS = "http://www.w3.org/2000/svg";
   const W = 640;
   const H = 220;
@@ -2115,7 +1933,7 @@ function buildPerformanceChart(snapshots) {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.setAttribute("class", "perf-svg");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "我的含息總報酬與 0050.TW 同期報酬比較折線圖");
+  svg.setAttribute("aria-label", label);
 
   const myVals = snapshots.map((s) => (isFiniteNum(s.my_return_pct) ? Number(s.my_return_pct) : 0));
   const bmVals = snapshots.map((s) => (isFiniteNum(s.benchmark_return_pct) ? Number(s.benchmark_return_pct) : null));
@@ -2181,7 +1999,8 @@ function buildPerformanceChart(snapshots) {
       points: bmPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
     }));
   }
-  bmPts.forEach(([x, y]) => {
+  const showDots = snapshots.length <= 30;
+  if (showDots) bmPts.forEach(([x, y]) => {
     svg.appendChild(makeSvg("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: "3.2", fill: "var(--warn)" }));
   });
 
@@ -2195,7 +2014,7 @@ function buildPerformanceChart(snapshots) {
       points: myPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
     }));
   }
-  myPts.forEach(([x, y]) => {
+  if (showDots) myPts.forEach(([x, y]) => {
     svg.appendChild(makeSvg("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: "3.6", fill: "var(--accent)" }));
   });
 
@@ -2212,7 +2031,7 @@ function buildPerformanceChart(snapshots) {
       "font-size": "10",
       "font-family": "var(--font-mono)",
     });
-    lbl.textContent = String(snapshots[idx].snapshot_date || "").slice(5) || "--";
+    lbl.textContent = String(snapshots[idx].snapshot_date || "--");
     svg.appendChild(lbl);
   }
 
@@ -2247,14 +2066,14 @@ function renderPerformance(d) {
         }),
       ]),
       el("div", { class: "perf-kpi-card" }, [
-        el("span", { text: "0050.TW 同期報酬" }),
+        el("span", { text: "0050 含息同期報酬" }),
         el("strong", {
           class: `mono ${bmRet !== null ? (bmRet > 0 ? "pos" : (bmRet < 0 ? "neg" : "")) : ""}`,
           text: bmRet !== null ? `${bmRet >= 0 ? "+" : ""}${bmRet.toFixed(2)}%` : "--",
         }),
       ]),
       el("div", { class: "perf-kpi-card" }, [
-        el("span", { text: "相對大盤超額報酬" }),
+        el("span", { text: "贏過 0050 多少" }),
         el("strong", {
           class: `mono ${alpha !== null ? (alpha > 0 ? "pos" : (alpha < 0 ? "neg" : "")) : ""}`,
           text: alpha !== null ? `${alpha >= 0 ? "+" : ""}${alpha.toFixed(2)}%` : "--",
@@ -2352,29 +2171,12 @@ function renderPerformance(d) {
 
   // 除權提醒與現金股利明細
   const splitBox = document.getElementById("split-notices-box");
-  const splits = Array.isArray(d.split_notices) ? d.split_notices : [];
-  if (splitBox) {
-    if (splits.length) {
-      splitBox.classList.remove("hidden");
-      splitBox.replaceChildren(
-        el("strong", { text: "近期持倉除權 / 股票分割提醒（本系統僅提醒不自動變動股數）" }),
-        el(
-          "ul",
-          {},
-          splits.map((sp) =>
-            el("li", {
-              text: typeof sp === "string"
-                ? sp
-                : (sp.message || `${sp.symbol} 於 ${sp.ex_date || "--"} 有除權／分割事件（比例 ${sp.ratio_text || sp.amount || "--"}），請留意參考價位調整。`),
-            }),
-          ),
-        ),
-      );
-    } else {
-      splitBox.classList.add("hidden");
-      splitBox.replaceChildren();
-    }
-  }
+  const splits = d.splits || [];
+  splitBox.classList.toggle("hidden", !splits.length);
+  splitBox.replaceChildren(
+    el("strong", { text: "已依股票分割／配股自動調整持股" }),
+    el("ul", {}, splits.map((sp) => el("li", { text: `${sp.symbol} ${sp.ex_date}：${fmtMoney(sp.shares_before)} 股 → ${fmtMoney(sp.shares_before + sp.shares_delta)} 股` }))),
+  );
 
   const divBody = document.getElementById("dividends-body");
   const dividends = Array.isArray(d.dividends) ? d.dividends : [];
@@ -2385,7 +2187,7 @@ function renderPerformance(d) {
           el("td", {
             colspan: "6",
             class: "muted-text",
-            text: "目前尚無入帳現金股利。若於除息日前持有配息標的，點擊上方「同步除權息與股利」將自動結算入帳。",
+            text: "目前尚無入帳現金股利。若於除息日前持有配息標的，會自動入帳。",
           }),
         ]),
       );
@@ -2412,75 +2214,53 @@ async function loadSchedules() {
 }
 
 async function loadRealityCheck() {
+  const summary = document.getElementById("reality-summary");
+  summary.textContent = "正在用 5 年日線重算...";
   const res = await api("/api/reality-check");
-  if (!res.ok) return;
-  const d = res.data;
-  const summaryEl = document.getElementById("reality-summary");
-
-  const extraChips = [];
-  if (isFiniteNum(d.max_drawdown_pct)) {
-    const mddVal = Math.abs(Number(d.max_drawdown_pct)).toFixed(2);
-    extraChips.push(
-      el("span", { class: "reality-chip" }, [
-        el("span", { text: "歷史最大連續回檔" }),
-        el("strong", { class: Number(mddVal) > 0 ? "neg" : "", text: `-${mddVal}%` }),
-        helpTipBtn("max_drawdown", "了解歷史最大連續回檔與獲利因子"),
-      ]),
-    );
-  }
-  if (isFiniteNum(d.profit_factor)) {
-    extraChips.push(
-      el("span", { class: "reality-chip" }, [
-        el("span", { text: "獲利因子（總賺÷總賠）" }),
-        el("strong", { text: `${Number(d.profit_factor).toFixed(2)}x` }),
-      ]),
-    );
-  } else if (d.profit_factor === null && Number(d.directional_signals || 0) > 0) {
-    extraChips.push(
-      el("span", { class: "reality-chip" }, [
-        el("span", { text: "獲利因子" }),
-        el("strong", { text: "尚無虧損樣本" }),
-      ]),
-    );
-  }
-  if (isFiniteNum(d.win_loss_ratio)) {
-    extraChips.push(
-      el("span", { class: "reality-chip" }, [
-        el("span", { text: "平均賺賠比" }),
-        el("strong", { text: `${Number(d.win_loss_ratio).toFixed(2)}` }),
-      ]),
-    );
-  }
-
-  summaryEl.replaceChildren(
-    ...[
-      el("strong", {
-        class: "mono",
-        text: `資料源 ${d.source} ｜ 方向命中率 ${d.accuracy_pct}%（${d.directional_signals} 筆訊號）｜ 平均報酬 ${d.avg_signal_return_pct >= 0 ? "+" : ""}${d.avg_signal_return_pct}% ｜ 平均 ${d.horizon_days} 日波動 ${d.mae_pct}%`,
-      }),
-      extraChips.length ? el("div", { class: "reality-metrics" }, extraChips) : null,
-      el("p", { style: "margin: 8px 0 0;", text: d.calibration_hint }),
-    ].filter(Boolean),
-  );
-
-  const body = document.getElementById("reality-body");
-  if (!d.per_symbol.length) {
-    body.replaceChildren(el("tr", {}, [el("td", { colspan: "4", class: "muted-text", text: "歷史資料筆數尚不足 25 筆，暫無法計算回測。" })]));
+  if (!res.ok) {
+    summary.textContent = res.data.error;
     return;
   }
-  body.replaceChildren(
-    ...d.per_symbol.map((r) =>
-      el("tr", {}, [
-        el("td", { text: `${r.name} (${r.symbol})` }),
-        el("td", { class: "num", text: `${r.directional_signals}` }),
-        el("td", { class: "num", text: r.accuracy_pct !== null ? `${r.accuracy_pct}%` : "無方向訊號" }),
-        el("td", {
-          class: `num ${(r.avg_signal_return_pct || 0) >= 0 ? "pos" : "neg"}`,
-          text: r.avg_signal_return_pct !== null ? `${r.avg_signal_return_pct >= 0 ? "+" : ""}${r.avg_signal_return_pct}%` : "--",
-        }),
+  const d = res.data;
+  summary.replaceChildren(el("strong", { text: d.verdict }));
+  const pct = (v) => el("td", { class: `num ${signCls(v)}`, text: `${signed(v)}%` });
+  const showCurve = (r) => document.getElementById("reality-chart").replaceChildren(
+    el("div", { class: "perf-legend" }, [
+      el("div", { class: "perf-legend-items" }, [
+        el("strong", { text: `${r.name}（${r.from} ～ ${r.to}）` }),
+        el("span", { class: "perf-legend-item" }, [el("span", { class: "legend-swatch legend-swatch-my" }), el("span", { text: "照規則進出" })]),
+        el("span", { class: "perf-legend-item" }, [el("span", { class: "legend-swatch legend-swatch-bm" }), el("span", { text: "直接抱著" })]),
       ]),
+    ]),
+    buildPerformanceChart(
+      r.curve.map((c) => ({ snapshot_date: c.date, my_return_pct: c.strategy, benchmark_return_pct: c.hold })),
+      `${r.name} 照規則進出與直接抱著的累積報酬`,
     ),
   );
+  document.getElementById("reality-body").replaceChildren(
+    ...d.per_symbol.map((r) => el("tr", {
+      class: "watch-row", tabindex: "0", onclick: () => showCurve(r), onkeydown: (ev) => { if (ev.key === "Enter") showCurve(r); },
+    }, [
+      el("td", { text: `${r.name} (${r.symbol})` }),
+      pct(r.strategy_return_pct),
+      pct(r.hold_return_pct),
+      el("td", { class: "num", text: `-${r.strategy_mdd_pct}% / -${r.hold_mdd_pct}%` }),
+      el("td", { class: "num", text: `${r.trades} / ${r.win_rate_pct ?? "--"}%` }),
+      el("td", { class: "num", text: `${r.exposure_pct}%` }),
+    ])),
+  );
+  document.getElementById("states-body").replaceChildren(
+    ...d.states.map((s) => el("tr", {}, s.samples ? [
+      el("td", {}, [el("span", { class: `tag tag-${s.action}`, text: s.label })]),
+      el("td", { class: "num", text: fmtMoney(s.samples) }),
+      pct(s.avg_return_pct),
+      pct(s.excess_pct),
+      pct(s.net_return_pct),
+      el("td", { class: "num", text: `${s.up_ratio_pct}%` }),
+      el("td", { text: s.significant ? "是" : "否，可能只是運氣" }),
+    ] : [el("td", { text: s.label }), el("td", { colspan: "6", class: "muted-text", text: "沒有樣本" })])),
+  );
+  if (d.per_symbol.length) showCurve(d.per_symbol[0]);
 }
 
 function switchTab(tabId) {
@@ -2493,6 +2273,7 @@ function switchTab(tabId) {
     }
   });
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === tabId));
+  if (tabId === "tab-forecast") loadRealityCheck();
 }
 
 function switchTradeSubtab(subtabId) {
@@ -2536,71 +2317,30 @@ function readSelectedMindsetChips(containerId) {
   return [...wrap.querySelectorAll(".mindset-chip.selected")].map((b) => b.dataset.mindsetKey).filter(Boolean);
 }
 
-function openConfirmModal(orderPayload, check) {
-  state.pendingOrder = orderPayload;
-  state.pendingCheck = check;
-  const cb = check.cost_breakdown || {};
-  const fillPrice = isFiniteNum(cb.market_price) ? Number(cb.market_price) : Number(orderPayload.price);
-  const shares = isFiniteNum(orderPayload.quantity) ? Number(orderPayload.quantity) : 0;
-  const notional = isFiniteNum(cb.notional) ? Number(cb.notional) : shares * fillPrice;
-  const sideZh = orderPayload.side === "BUY" ? "買進" : "賣出";
-
+function openConfirmModal(order, check) {
+  state.pendingOrder = order;
+  const est = check.estimate;
+  const buy = order.side === "BUY";
+  const how = est.immediate ? `預估以 ${fmtMoney(est.est_price)} 元立即成交` : "會先掛單等待成交";
   document.getElementById("modal-summary").textContent =
-    `準備以最新市價 ${fmtMoney(fillPrice)} 元${sideZh} ${orderPayload.symbol} 共 ${fmtMoney(shares)} 股（委託總額 ${fmtMoney(notional)} 元）。`;
-  document.getElementById("modal-max-loss").textContent = `${fmtMoney(check.max_loss_estimate)} 元`;
-
-  const localCost = calcTwCosts(orderPayload.symbol, orderPayload.side, shares, fillPrice);
-  const localRt = estimateRoundtripLoss(
-    orderPayload.symbol,
-    shares,
-    fillPrice,
-    isFiniteNum(orderPayload.stop_loss_price) ? Number(orderPayload.stop_loss_price) : null,
+    `${buy ? "買進" : "賣出"} ${state.orderQuote?.name || ""} ${order.symbol} 共 ${fmtMoney(order.quantity)} 股，${order.price_type === "LIMIT" ? `限價 ${fmtMoney(order.limit_price)} 元` : "市價"}，${how}。`;
+  document.getElementById("modal-max-loss").parentElement.classList.toggle("hidden", !buy);
+  document.getElementById("modal-max-loss").textContent = `${fmtMoney(est.max_loss)} 元`;
+  const row = (label, value) => el("div", { class: "modal-cost-row" }, [el("span", { text: label }), el("strong", { class: "mono", text: `${fmtMoney(value)} 元` })]);
+  document.getElementById("modal-cost-breakdown").replaceChildren(
+    row("成交金額", est.notional),
+    row("手續費", est.fee),
+    ...(buy ? [row("需要現金", est.cash_needed)] : [row("證交稅", est.tax), row("扣費稅後入帳", est.net_cash_delta)]),
   );
-  const fee = isFiniteNum(cb.fee) ? Number(cb.fee) : localCost.fee;
-  const tax = isFiniteNum(cb.tax) ? Number(cb.tax) : localCost.tax;
-  const estSellFee = isFiniteNum(cb.est_sell_fee) ? Number(cb.est_sell_fee) : localRt.estSellFee;
-  const estSellTax = isFiniteNum(cb.est_sell_tax) ? Number(cb.est_sell_tax) : localRt.estSellTax;
-  const netMaxLoss = isFiniteNum(cb.net_max_loss_estimate)
-    ? Number(cb.net_max_loss_estimate)
-    : (orderPayload.side === "BUY" ? localRt.netMaxLoss : fee + tax);
-
-  const costBox = document.getElementById("modal-cost-breakdown");
-  if (costBox) {
-    costBox.replaceChildren(
-      el("div", { class: "modal-cost-row" }, [
-        el("span", { text: orderPayload.side === "BUY" ? "買進手續費" : "賣出手續費" }),
-        el("strong", { class: "mono", text: `${fmtMoney(fee)} 元` }),
-      ]),
-      el("div", { class: "modal-cost-row" }, [
-        el("span", { text: orderPayload.side === "SELL" ? "賣出證交稅" : "停損賣出預估費 / 稅" }),
-        el("strong", {
-          class: "mono",
-          text: orderPayload.side === "SELL"
-            ? `${fmtMoney(tax)} 元`
-            : `${fmtMoney(estSellFee)} / ${fmtMoney(estSellTax)} 元`,
-        }),
-      ]),
-      el("div", { class: "modal-cost-row", style: "grid-column: 1 / -1;" }, [
-        el("span", { text: orderPayload.side === "BUY" ? "含費稅真實最大虧損估算" : "本次交易費稅合計" }),
-        el("strong", { class: "mono pos", text: `${fmtMoney(netMaxLoss)} 元` }),
-      ]),
-    );
-  }
-
-  const list = document.getElementById("modal-reasons");
-  list.replaceChildren(...(check.reasons || []).map((r) => el("li", { text: r })));
-
+  document.getElementById("modal-reasons").replaceChildren(...check.reasons.map((r) => el("li", { text: r })));
   renderMindsetChips("modal-mindset-chips", []);
-  const noteInput = document.getElementById("modal-journal-note");
-  if (noteInput) noteInput.value = "";
-
+  document.getElementById("modal-journal-note").value = "";
   document.getElementById("confirm-modal").classList.remove("hidden");
   document.getElementById("modal-confirm").focus();
 }
 
 function closeConfirmModal() {
   state.pendingOrder = null;
-  state.pendingCheck = null;
   document.getElementById("confirm-modal").classList.add("hidden");
 }
 
@@ -2617,10 +2357,10 @@ function closeAccountModal() {
 }
 
 function openJournalModal(order) {
-  state.editingOrderId = order.order_id ?? order.id;
+  state.editingOrderId = order.id;
   const sideZh = order.side === "BUY" ? "買進" : "賣出";
   document.getElementById("journal-modal-meta").textContent =
-    `單號 #${state.editingOrderId} · ${order.symbol} ${sideZh} ${fmtMoney(order.quantity)} 股 @ ${fmtMoney(order.price)} 元`;
+    `單號 #${state.editingOrderId} · ${order.symbol} ${sideZh} ${fmtMoney(order.quantity)} 股${order.price === null ? "" : ` @ ${fmtMoney(order.price)} 元`}`;
   renderMindsetChips("journal-mindset-chips", parseMindsetTags(order.mindset_tags));
   document.getElementById("journal-edit-note").value = order.journal_note || "";
   document.getElementById("journal-edit-feedback").textContent = "";
@@ -2647,48 +2387,58 @@ function closeResetAccountModal() {
 }
 
 function renderForecastResult(d) {
-  const box = document.getElementById("forecast-result");
-  const minVal = Math.min(d.low_price, d.latest_close) * 0.99;
-  const maxVal = Math.max(d.high_price, d.latest_close) * 1.01;
-  const span = maxVal - minVal || 1;
-  const pct = (v) => `${Math.max(0, Math.min(100, ((v - minVal) / span) * 100)).toFixed(1)}%`;
-
+  const minVal = Math.min(d.low_price, d.price) * 0.99;
+  const span = Math.max(d.high_price, d.price) * 1.01 - minVal;
+  const pct = (v) => `${(((v - minVal) / span) * 100).toFixed(1)}%`;
   const band = el("div", { class: "gauge-band" });
   band.style.left = pct(d.low_price);
-  band.style.width = `${Math.max(4, ((d.high_price - d.low_price) / span) * 100).toFixed(1)}%`;
-
-  const nowMark = el("div", { class: "gauge-marker gauge-marker-now", title: `現價 ${d.latest_close}` });
-  nowMark.style.left = pct(d.latest_close);
-
-  const expMark = el("div", { class: "gauge-marker gauge-marker-exp", title: `中位推估 ${d.expected_price}` });
-  expMark.style.left = pct(d.expected_price);
-
-  const riskCls = d.risk_level === "高" ? "tag-HEAVY_BUY" : (d.risk_level === "中" ? "tag-HOLD" : "tag-ADD");
-
-  box.replaceChildren(
-    el("div", { class: "panel-head", style: "margin-bottom: 0;" }, [
-      el("strong", { text: `${d.name} (${d.symbol}) · 現價 ${fmtMoney(d.latest_close)} 元` }),
-      el("span", { class: `tag ${riskCls}`, text: `波動風險：${d.risk_level}` }),
-    ]),
+  band.style.width = `${(((d.high_price - d.low_price) / span) * 100).toFixed(1)}%`;
+  const mark = (cls, value, title) => {
+    const node = el("div", { class: `gauge-marker ${cls}`, title });
+    node.style.left = pct(value);
+    return node;
+  };
+  const cell = (label, price, ret) => el("div", {}, [
+    el("span", { class: "muted-text", text: label }),
+    el("strong", { class: "mono", text: `${fmtMoney(price)} 元` }),
+    el("span", { class: `mono ${signCls(ret)}`, text: `${signed(ret)}%` }),
+  ]);
+  const fit = d.r_squared >= 0.5 ? "大盤可以解釋大部分波動" : (d.r_squared >= 0.2 ? "大盤只能解釋一部分波動" : "和大盤關係很弱，這個推算參考價值低");
+  document.getElementById("forecast-result").replaceChildren(
+    el("strong", { text: `${d.name} (${d.symbol}) · 現價 ${fmtMoney(d.price)} 元` }),
     el("div", { class: "gauge-wrap" }, [
-      el("div", { class: "gauge-legend" }, [
-        el("span", { class: "mono", text: `低標 ${fmtMoney(d.low_price)}` }),
-        el("span", { class: "mono", text: `中位 ${fmtMoney(d.expected_price)}` }),
-        el("span", { class: "mono", text: `高標 ${fmtMoney(d.high_price)}` }),
-      ]),
-      el("div", { class: "gauge-bar" }, [band, nowMark, expMark]),
-      el("div", { class: "gauge-legend" }, [
-        el("span", { text: "灰標：目前股價" }),
-        el("span", { text: "藍標：情境預期中位" }),
-      ]),
+      el("div", { class: "gauge-bar" }, [band, mark("gauge-marker-now", d.price, "現價"), mark("gauge-marker-exp", d.expected_price, "中間值")]),
+      el("div", { class: "gauge-legend" }, [el("span", { text: "灰標：現價" }), el("span", { text: "藍標：連動中間值" })]),
     ]),
     el("div", { class: "forecast-range" }, [
-      el("div", {}, [el("span", { class: "muted-text", text: "保守低標" }), el("strong", { class: "mono", text: `${fmtMoney(d.low_price)} 元` })]),
-      el("div", {}, [el("span", { class: "muted-text", text: "中位推估" }), el("strong", { class: "mono", text: `${fmtMoney(d.expected_price)} (${d.expected_return_pct >= 0 ? "+" : ""}${d.expected_return_pct}%)` })]),
-      el("div", {}, [el("span", { class: "muted-text", text: "樂觀高標" }), el("strong", { class: "mono", text: `${fmtMoney(d.high_price)} 元` })]),
+      cell("較差情況", d.low_price, d.low_return_pct),
+      cell("中間值", d.expected_price, d.expected_return_pct),
+      cell("較好情況", d.high_price, d.high_return_pct),
     ]),
-    el("p", { class: "rationale-box", style: "margin-bottom: 0;", text: d.plain_explanation }),
+    el("p", {
+      class: "rationale-box",
+      style: "margin-bottom: 0;",
+      text: `過去 ${d.samples} 個 5 日區間中，大盤每變動 1%，這檔平均變動 ${d.beta}%（R² ${d.r_squared}，${fit}）。`
+        + `若大盤 5 日 ${signed(d.market_change_pct, 1)}%，歷史上約八成情況落在這個區間。這是過去連動的換算，不是預測。`
+        + (d.extrapolated ? ` 注意：這段期間大盤 5 日最大變動只有 ${d.max_seen_market_move_pct}%，你假設的幅度沒有發生過，結果不可靠。` : ""),
+    }),
   );
+}
+
+function wireStockSearch(inputId, listId) {
+  const input = document.getElementById(inputId);
+  input.addEventListener("input", () => {
+    clearTimeout(state.searchTimer);
+    const q = input.value.trim();
+    if (!q || q.includes(" - ")) return;
+    state.searchTimer = setTimeout(async () => {
+      const res = await api(`/api/stocks/search?q=${encodeURIComponent(q)}`);
+      if (!res.ok) return;
+      document.getElementById(listId).replaceChildren(
+        ...res.data.items.map((item) => el("option", { value: `${item.symbol} - ${item.symbol_name}` })),
+      );
+    }, 180);
+  });
 }
 
 function wireEvents() {
@@ -2739,7 +2489,7 @@ function wireEvents() {
       }
       if (!state.aiStatus.configured) {
         state.aiDailyExpanded = !state.aiDailyExpanded;
-        renderAiDailyBrief();
+        loadAiStatus(); // Ollama 可能在開啟網頁後才啟動
         return;
       }
       if (state.aiDailyBrief) {
@@ -2935,81 +2685,38 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("order-group").addEventListener("change", () => populateOrderCategories());
-  document.getElementById("order-category").addEventListener("change", () => loadOrderSymbolsForCategory());
-  document.getElementById("order-symbol").addEventListener("change", prefillPriceForSelected);
+  document.getElementById("order-symbol-input").addEventListener("change", (e) => pickOrderSymbol(e.target.value));
   document.getElementById("side-buy-btn").addEventListener("click", () => setOrderSide("BUY"));
   document.getElementById("side-sell-btn").addEventListener("click", () => setOrderSide("SELL"));
   document.getElementById("lot-mode-lot").addEventListener("click", () => setLotMode("lot"));
   document.getElementById("lot-mode-odd").addEventListener("click", () => setLotMode("odd"));
-  ["order-qty", "order-price", "order-sl", "order-tp"].forEach((id) => {
-    const input = document.getElementById(id);
-    if (input) {
-      input.addEventListener("input", updateOrderRiskPreview);
-      input.addEventListener("change", updateOrderRiskPreview);
-    }
+  document.getElementById("price-market-btn").addEventListener("click", () => setPriceType("MARKET"));
+  document.getElementById("price-limit-btn").addEventListener("click", () => setPriceType("LIMIT"));
+  ["order-qty", "order-limit", "order-sl", "order-tp"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", scheduleOrderPreview);
   });
-  updateOrderRiskPreview();
+  scheduleOrderPreview();
+  wireStockSearch("order-symbol-input", "order-suggestions");
+  wireStockSearch("watchlist-input", "watchlist-suggestions");
 
   const wlInput = document.getElementById("watchlist-input");
-  wlInput.addEventListener("input", () => {
-    clearTimeout(state.searchTimer);
-    const q = wlInput.value.trim();
-    if (!q) return;
-    state.searchTimer = setTimeout(async () => {
-      const res = await api(`/api/stocks/search?q=${encodeURIComponent(q)}`);
-      if (!res.ok) return;
-      document.getElementById("watchlist-suggestions").replaceChildren(
-        ...(res.data.items || []).map((item) =>
-          el("option", { value: `${item.symbol} - ${item.symbol_name}` }),
-        ),
-      );
-    }, 180);
-  });
-
   document.getElementById("watchlist-add-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = document.getElementById("watchlist-feedback");
     const raw = wlInput.value.trim();
     if (!raw) return;
-    fb.textContent = "正在抓取並驗證報價...";
+    fb.textContent = "正在向證交所確認並下載 5 年日線...";
     const res = await api("/api/watchlist", {
       method: "POST",
       body: JSON.stringify({ symbol: raw }),
     });
     if (res.ok) {
       wlInput.value = "";
-      fb.textContent = "已新增至核心追蹤清單！";
-      const stocks = res.data.stocks || [];
-      if (stocks.length) state.selectedSymbol = stocks[stocks.length - 1].symbol;
-      if (Number(state.accountId) !== 1) {
-        await loadOverview();
-      } else {
-        renderOverview(res.data);
-      }
-      await loadRealityCheck();
+      fb.textContent = `已新增 ${res.data.name}。${res.data.warning ? `歷史日線稍後重試（${res.data.warning}）` : ""}`;
+      state.selectedSymbol = res.data.symbol;
+      await loadOverview();
     } else {
       fb.textContent = res.data.error || "新增失敗";
-    }
-  });
-
-  document.getElementById("source-select").addEventListener("change", async (e) => {
-    const res = await api("/api/source", {
-      method: "POST",
-      body: JSON.stringify({ source: e.target.value }),
-    });
-    if (res.ok) {
-      if (Number(state.accountId) !== 1) {
-        await loadOverview();
-      } else {
-        renderOverview(res.data);
-      }
-      await Promise.all([loadRealityCheck(), loadPerformance()]);
-    } else {
-      const notice = document.getElementById("source-notice-banner");
-      notice.textContent = res.data.error || "切換資料源失敗";
-      notice.classList.remove("hidden");
-      await loadOverview();
     }
   });
 
@@ -3017,8 +2724,8 @@ function wireEvents() {
     state.liveRefreshing = true;
     renderLiveSyncStatus();
     try {
-      await api("/api/schedules/fetch_post_market/run", { method: "POST" });
-      await Promise.all([loadOverview(), loadSchedules(), loadRealityCheck()]);
+      await api("/api/refresh", { method: "POST" });
+      await loadOverview();
     } finally {
       state.liveRefreshing = false;
       await pollLiveStatus();
@@ -3061,34 +2768,13 @@ function wireEvents() {
   document.getElementById("order-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = document.getElementById("order-feedback");
-    const { lotMode, rawQty, shares } = getOrderActualShares();
-    if (shares <= 0 || (lotMode === "odd" && rawQty > 999)) {
-      fb.textContent = lotMode === "odd" ? "零股請輸入 1～999 股。" : "請輸入至少 1 張以上。";
-      return;
-    }
-    const payload = {
-      account_id: state.accountId,
-      symbol: document.getElementById("order-symbol").value,
-      side: document.getElementById("order-side").value,
-      lot_mode: lotMode,
-      ...(lotMode === "lot" ? { lots: rawQty } : {}),
-      quantity: shares,
-      price: Number(document.getElementById("order-price").value),
-      stop_loss_price: document.getElementById("order-sl").value || null,
-      take_profit_price: document.getElementById("order-tp").value || null,
-    };
-
+    const payload = buildOrderPayload();
     const res = await api("/api/orders/preview", { method: "POST", body: JSON.stringify(payload) });
-    if (!res.ok) {
-      fb.textContent = `輸入格式錯誤：${res.data.error}`;
-      return;
-    }
-    if (res.data.requires_confirmation) {
+    if (res.ok && res.data.requires_confirmation) {
       fb.textContent = "";
       openConfirmModal(payload, res.data);
     } else {
-      fb.textContent = `風控攔截：${(res.data.reasons || []).join("；")}`;
-      await loadOverview();
+      fb.textContent = res.ok ? res.data.reasons.join("；") : res.data.error;
     }
   });
 
@@ -3134,49 +2820,27 @@ function wireEvents() {
     const fb = document.getElementById("order-feedback");
     const res = await api("/api/orders", { method: "POST", body: JSON.stringify(payload) });
     if (res.ok && res.data.ok) {
-      const ord = res.data.order || {};
-      const feePart = isFiniteNum(ord.fee) ? `，手續費 ${fmtMoney(ord.fee)} 元` : "";
-      const taxPart = isFiniteNum(ord.tax) && Number(ord.tax) > 0 ? `、證交稅 ${fmtMoney(ord.tax)} 元` : "";
-      fb.textContent = `模擬下單成功（單號 #${ord.order_id}，市價 ${fmtMoney(ord.price)} 元${feePart}${taxPart}）！`;
+      const ord = res.data.order;
+      fb.textContent = res.data.status === "FILLED"
+        ? `已成交（單號 #${ord.id}）：${fmtMoney(ord.quantity)} 股 @ ${fmtMoney(ord.price)} 元，手續費 ${fmtMoney(ord.fee)} 元${ord.tax ? `、證交稅 ${fmtMoney(ord.tax)} 元` : ""}。`
+        : `委託已掛出（單號 #${ord.id}），等待 ${ord.trade_date} 撮合。`;
     } else {
-      const reasons = res.data.check?.reasons?.join("；") || res.data.error || "下單未通過";
-      fb.textContent = `無法下單：${reasons}`;
+      fb.textContent = `無法下單：${res.data.reasons?.join("；") || res.data.error}`;
     }
     await Promise.all([loadOverview(), loadPerformance()]);
   });
 
-  document.getElementById("btn-check-triggers").addEventListener("click", async () => {
-    const fb = document.getElementById("order-feedback");
-    const res = await api("/api/positions/check-triggers", {
-      method: "POST",
-      body: JSON.stringify({ account_id: state.accountId }),
-    });
-    if (res.ok) {
-      fb.textContent = res.data.triggered.length
-        ? `已自動觸發 ${res.data.triggered.length} 筆停損/停利單！`
-        : "目前持倉尚未觸及停損或停利價格。";
-      await Promise.all([loadOverview(), loadPerformance()]);
-    }
-  });
-
   const mktInput = document.getElementById("forecast-mkt");
-  const volInput = document.getElementById("forecast-vol");
   mktInput.addEventListener("input", () => {
     document.getElementById("val-mkt").textContent = `${Number(mktInput.value) >= 0 ? "+" : ""}${Number(mktInput.value).toFixed(1)}%`;
   });
-  volInput.addEventListener("input", () => {
-    document.getElementById("val-vol").textContent = `${Number(volInput.value).toFixed(1)} 倍`;
-  });
-
   document.getElementById("forecast-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const res = await api("/api/forecast/simulate", {
+    const res = await api("/api/scenario", {
       method: "POST",
       body: JSON.stringify({
         symbol: document.getElementById("forecast-symbol").value,
         market_change_pct: Number(mktInput.value),
-        volume_multiplier: Number(volInput.value),
-        news_sentiment: document.getElementById("forecast-news").value,
       }),
     });
 
@@ -3199,13 +2863,9 @@ async function loadClasses() {
   if (!res.ok) return;
 
   const d = res.data;
-  if (!state.classGroup && !q) {
-    state.allClasses = d.categories || [];
-    populateOrderCategories();
-  }
   const totalCats = Object.values(d.group_counts).reduce((a, b) => a + b, 0);
   document.getElementById("classes-summary").textContent = d.categories.length
-    ? `共 ${totalCats} 個分類 · 收錄 ${d.unique_symbols} 檔不重複台股（${d.total_quote_rows} 筆）· 更新：${d.last_updated_at || "--"}`
+    ? `共 ${totalCats} 個分類 · 收錄 ${d.unique_symbols} 檔不重複台股（${d.total_quote_rows} 筆）· 更新：${formatTaipeiShort(d.last_updated_at) || "--"}`
     : "尚未同步台股全類別資料，請點擊右側「立即同步全類別」。";
 
   const exportLink = document.getElementById("btn-export-csv");
@@ -3279,7 +2939,8 @@ async function loadCategoryQuotes(categoryKey, refresh = false) {
   const res = await api(`/api/classes/${encodeURIComponent(categoryKey)}/quotes${suffix}`);
   if (!res.ok) return;
 
-  const { category, quotes } = res.data;
+  const { category, quotes, refresh_error: refreshError } = res.data;
+  if (refreshError) document.getElementById("classes-sync-msg").textContent = refreshError;
   document.getElementById("selected-class-title").textContent = `${category.group_type} · ${category.name}（${quotes.length} 檔）`;
 
   const body = document.getElementById("class-quotes-body");
@@ -3314,14 +2975,7 @@ async function loadCategoryQuotes(categoryKey, refresh = false) {
             type: "button",
             class: "btn btn-ghost btn-sm",
             text: "帶入下單",
-            onclick: async () => {
-              document.getElementById("order-group").value = category.group_type || "";
-              populateOrderCategories(category.category_key);
-              await loadOrderSymbolsForCategory(item.symbol);
-              setOrderSide("BUY");
-              switchTab("tab-trade");
-              switchTradeSubtab("subtab-order");
-            },
+            onclick: () => openOrderFor(item.symbol),
           }) : el("span", { class: "muted-text", text: "--" }),
         ]),
       ]);
@@ -3351,7 +3005,7 @@ function startSyncPolling() {
       setTimeout(() => track.classList.add("hidden"), 400);
       msgEl.textContent = s.last_error
         ? `同步完成（部分異常）：${s.synced_categories} 類別、${s.total_quote_rows} 筆，錯誤：${s.last_error}`
-        : `同步完成：共 ${s.synced_categories} 類別、${s.total_quote_rows} 筆報價（${s.last_finished_at || ""}）`;
+        : `同步完成：共 ${s.synced_categories} 類別、${s.total_quote_rows} 筆報價（${formatTaipeiShort(s.last_finished_at)}）`;
       await Promise.all([loadClasses(), loadSchedules()]);
     }
   }, 1500);
@@ -3449,7 +3103,7 @@ function renderLiveSyncStatus() {
 }
 
 function flashSyncIndicators() {
-  ["live-sync-status", "latest-quote-pill"].forEach((id) => {
+  ["live-sync-status", "index-pill"].forEach((id) => {
     const node = document.getElementById(id);
     if (!node) return;
     node.classList.add("flash-updated");
@@ -3462,9 +3116,11 @@ async function refreshAllLiveViews() {
   renderLiveSyncStatus();
   flashSyncIndicators();
   try {
-    const tasks = [loadOverview(), loadSchedules(), loadRealityCheck()];
+    const tasks = [loadOverview(), loadSchedules()];
+    if (state.selectedSymbol) tasks.push(loadPriceChart(state.selectedSymbol));
     if (document.getElementById("tab-trade").classList.contains("active")) {
       tasks.push(loadPerformance());
+      if (state.orderSymbol) tasks.push(loadOrderQuote(state.orderSymbol).then(scheduleOrderPreview));
     }
     if (document.getElementById("tab-classes").classList.contains("active") && state.selectedCategoryKey) {
       tasks.push(loadCategoryQuotes(state.selectedCategoryKey, true));
@@ -3529,7 +3185,7 @@ async function pollLiveStatus() {
 document.addEventListener("DOMContentLoaded", async () => {
   wireEvents();
   state.initialOverviewLoadedAt = Date.now();
-  await Promise.all([loadOverview(), loadAiStatus(), loadPerformance(), loadSchedules(), loadRealityCheck(), loadClasses(), pollLiveStatus()]);
+  await Promise.all([loadOverview(), loadAiStatus(), loadPerformance(), loadSchedules(), loadClasses(), pollLiveStatus()]);
   setInterval(renderLiveSyncStatus, 1000);
   setInterval(pollLiveStatus, 5000);
 });

@@ -1,11 +1,13 @@
-"""Yahoo Finance 真實市場資料轉接器（實作 MarketDataAdapter 協定，免 API Key）。"""
+"""Yahoo Finance 真實市場資料轉接器（免 API Key）。"""
 
 from __future__ import annotations
 
 import json
 import math
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.error import HTTPError
 from urllib.parse import quote as url_quote
 from urllib.request import Request, urlopen
 
@@ -234,59 +236,31 @@ def parse_yahoo_events_payload(symbol: str, payload: dict[str, Any]) -> list[dic
 class YahooFinanceAdapter:
     """真實市場轉接器：透過 Yahoo Finance 公開圖表端點抓取歷史與最新日線報價。"""
 
-    # shortcut: 使用 Yahoo Finance 公開圖表端點（免 API Key，盤中約延遲 15 分鐘）；未來需即時逐筆報價再新增 FugleAdapter / AlpacaAdapter
-    source_name = "yahoo"
-
     def __init__(
         self,
         *,
-        range_str: str = "3mo",
         timeout_sec: float = 10.0,
         opener: Callable[..., Any] | None = None,
     ) -> None:
-        self.range_str = range_str
         self.timeout_sec = timeout_sec
         self._opener = opener or urlopen
-        self.last_errors: dict[str, str] = {}
 
-    def fetch_symbol(self, symbol: str, *, range_str: str | None = None) -> list[Quote]:
-        """抓取單一標的最近日線報價。"""
-        rng = range_str or self.range_str
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(symbol, safe='')}?range={rng}&interval=1d"
+    def fetch_history(self, symbol: str, *, range_str: str = "5y") -> tuple[list[Quote], list[dict[str, Any]]]:
+        """一次取得還原分割後的日線與除權息事件；遇網路瞬斷重試一次。"""
+        url = (
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(symbol, safe='')}"
+            f"?range={range_str}&interval=1d&events=div,splits"
+        )
         req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
-        with self._opener(req, timeout=self.timeout_sec) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        return parse_yahoo_chart_payload(symbol, payload)
-
-    def fetch_quotes(self, symbols: list[str]) -> list[Quote]:
-        """批次抓取多檔標的，單檔失敗時保留其餘成功標的並記錄 last_errors。"""
-        self.last_errors = {}
-        all_quotes: list[Quote] = []
-        for symbol in symbols:
+        for attempt in (0, 1):
             try:
-                quotes = self.fetch_symbol(symbol)
-                if not quotes:
-                    self.last_errors[symbol] = "未回傳任何有效報價"
-                else:
-                    all_quotes.extend(quotes)
-            except Exception as exc:  # noqa: BLE001 - 單檔失敗不應拖垮整批查詢
-                self.last_errors[symbol] = f"{type(exc).__name__}: {exc}"
-        return all_quotes
-
-    def fetch_corporate_actions(self, symbols: list[str], *, range_str: str = "1y") -> list[dict[str, Any]]:
-        """批次抓取多檔標的之除息與除權／股票分割事件，單檔失敗記錄 last_errors 不中斷整批。"""
-        self.last_errors = {}
-        all_actions: list[dict[str, Any]] = []
-        for symbol in symbols:
-            try:
-                url = (
-                    f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(symbol, safe='')}"
-                    f"?range={range_str}&interval=1d&events=div,splits"
-                )
-                req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
                 with self._opener(req, timeout=self.timeout_sec) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
-                all_actions.extend(parse_yahoo_events_payload(symbol, payload))
-            except Exception as exc:  # noqa: BLE001 - 單檔失敗不應拖垮整批查詢
-                self.last_errors[symbol] = f"{type(exc).__name__}: {exc}"
-        return all_actions
+                break
+            except HTTPError:
+                raise
+            except OSError:
+                if attempt:
+                    raise
+                time.sleep(0.5)
+        return parse_yahoo_chart_payload(symbol, payload), parse_yahoo_events_payload(symbol, payload)

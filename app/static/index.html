@@ -3,10 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>股伴 StockMate · 台股白話分析與模擬工作站</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <title>股伴 StockMate · 台股真實行情與模擬交易</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -58,7 +55,7 @@
           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <span id="theme-label">深色終端模式</span>
         </button>
-        <p class="sidebar-note">數據經驗證與防上頭風控保護</p>
+        <p class="sidebar-note">真實行情、模擬資金，不會送出真實委託</p>
       </div>
     </aside>
 
@@ -67,7 +64,8 @@
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="page-title">盤勢總覽與個股診斷</h1>
-          <span id="latest-quote-pill" class="mono-pill">--</span>
+          <span id="session-pill" class="mono-pill">--</span>
+          <span id="index-pill" class="mono-pill">加權指數 --</span>
           <span id="live-sync-status" class="mono-pill live-sync-pill" role="status" aria-live="polite">同步檢查中...</span>
         </div>
         <div class="topbar-right">
@@ -78,13 +76,6 @@
               <option value="60" selected>自動 60 秒</option>
               <option value="300">自動 5 分</option>
               <option value="0">暫停自動</option>
-            </select>
-          </div>
-          <div class="source-control">
-            <span id="source-dot" class="status-dot" aria-hidden="true"></span>
-            <select id="source-select" class="source-select" aria-label="行情資料源">
-              <option value="yahoo">真實市場 (Yahoo Finance)</option>
-              <option value="mock">模擬市場 (Mock)</option>
             </select>
           </div>
           <button id="btn-refresh-market" class="btn btn-ghost" type="button">
@@ -118,7 +109,7 @@
               <span id="kpi-dividends" class="strip-sub mono">累計現金股利 0 元</span>
             </div>
             <div class="strip-cell">
-              <span class="strip-label">可用模擬現金</span>
+              <span class="strip-label">可用現金（已扣掛單圈存）</span>
               <strong id="kpi-cash" class="strip-value mono">--</strong>
               <span class="strip-sub strip-sub-help">單標配置上限 20% <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解單標上限 20% 與冷靜鎖">?</button></span>
             </div>
@@ -128,7 +119,7 @@
               <span class="strip-sub strip-sub-help">單日 -5% 啟動冷靜鎖 <button class="help-tip-btn" type="button" data-glossary="risk_guard" aria-label="了解冷靜鎖保護機制">?</button></span>
             </div>
             <div class="strip-cell">
-              <span class="strip-label">市場平均健康度</span>
+              <span class="strip-label">自選股平均趨勢分數</span>
               <strong id="kpi-health" class="strip-value mono">--</strong>
               <span id="kpi-health-note" class="strip-sub">--</span>
             </div>
@@ -153,8 +144,8 @@
                 <button id="guide-step-1" class="guide-step-btn" type="button">
                   <span class="guide-step-num mono">01</span>
                   <span class="guide-step-copy">
-                    <strong>看白話建議挑標的</strong>
-                    <span>點選下方任一檔股票，先看右側白話理由、體溫與防守價</span>
+                    <strong>先看懂一檔股票的狀態</strong>
+                    <span>點選下方任一檔股票，看右側 K 線、趨勢狀態與支撐壓力</span>
                   </span>
                 </button>
               </li>
@@ -163,7 +154,7 @@
                   <span class="guide-step-num mono">02</span>
                   <span class="guide-step-copy">
                     <strong>去模擬交易用假錢練設停損</strong>
-                    <span>先看下單前即時試算，確認不超 20% 上限並設定停損價</span>
+                    <span>依證交所即時五檔成交，下單前先看費稅與最大虧損</span>
                   </span>
                 </button>
               </li>
@@ -171,8 +162,8 @@
                 <button id="guide-step-3" class="guide-step-btn" type="button">
                   <span class="guide-step-num mono">03</span>
                   <span class="guide-step-copy">
-                    <strong>到情境模擬預演大跌風險</strong>
-                    <span>試拉大盤下跌情境與查看歷史回檔，提早感受市場波動</span>
+                    <strong>看規則過去到底有沒有用</strong>
+                    <span>用 5 年歷史對照「照規則做」與「直接抱著」，再決定要不要信</span>
                   </span>
                 </button>
               </li>
@@ -201,7 +192,7 @@
               <div class="panel-head panel-head-wrap">
                 <div>
                   <h2>核心追蹤標的</h2>
-                  <span class="muted-text">點選任一列檢視白話診斷，可自由增減喜好的股票</span>
+                  <span class="muted-text">價格為即時報價；趨勢分數與狀態依已收盤日線計算</span>
                 </div>
                 <form id="watchlist-add-form" class="watchlist-form">
                   <input id="watchlist-input" class="input-compact" list="watchlist-suggestions" type="text" placeholder="新增代號或股名（如 2303 / 聯電）" autocomplete="off" />
@@ -217,8 +208,8 @@
                       <th>標的</th>
                       <th>近 20 日走勢</th>
                       <th class="num">現價 / 漲跌</th>
-                      <th class="num">健康度</th>
-                      <th>操作建議</th>
+                      <th class="num">趨勢分數</th>
+                      <th>趨勢狀態</th>
                       <th></th>
                     </tr>
                   </thead>
@@ -227,7 +218,7 @@
               </div>
             </section>
 
-            <aside id="stock-inspector" class="panel inspector-panel" aria-label="個股白話診斷面板">
+            <aside id="stock-inspector" class="panel inspector-panel" aria-label="個股診斷面板">
               <p class="muted-text">請選擇左側標的。</p>
             </aside>
           </div>
@@ -238,7 +229,7 @@
           <section class="panel" style="margin-bottom: 16px;">
             <div class="panel-head">
               <div>
-                <h2>Yahoo 台股全類別即時行情</h2>
+                <h2>台股全類別行情（Yahoo，定時同步）</h2>
                 <p id="classes-summary" class="muted-text" style="margin-top: 2px;">載入中...</p>
               </div>
               <div class="btn-group">
@@ -298,88 +289,71 @@
             <div class="trade-split">
               <section class="panel">
                 <h2>防呆委託下單單據</h2>
-                <p class="muted-text" style="margin-bottom: 14px;">採台股最新市價防作弊成交，自動計入手續費與證交稅，並檢查 20% 單標上限與冷靜鎖。</p>
+                <p class="muted-text" style="margin-bottom: 14px;">盤中依證交所即時五檔成交；收盤後送出的委託會預約到下一個交易日。</p>
                 <form id="order-form" class="form-stack">
-                  <div class="form-row">
-                    <label class="field">
-                      <span>類股分組</span>
-                      <select id="order-group">
-                        <option value="">全部類別</option>
-                        <option value="__watchlist__">核心自選清單</option>
-                        <option value="上市">上市類股</option>
-                        <option value="上櫃">上櫃類股</option>
-                        <option value="興櫃">興櫃類股</option>
-                        <option value="概念股">概念股</option>
-                        <option value="集團股">集團股</option>
-                        <option value="電子產業">電子產業</option>
-                      </select>
-                    </label>
-                    <label class="field">
-                      <span>選擇類別</span>
-                      <select id="order-category"></select>
-                    </label>
-                  </div>
-
                   <label class="field">
-                    <span>股票代碼</span>
-                    <select id="order-symbol" required></select>
+                    <span>股票代碼或名稱</span>
+                    <input id="order-symbol-input" list="order-suggestions" type="text" placeholder="例如 2330 或 台積電" autocomplete="off" required />
+                    <datalist id="order-suggestions"></datalist>
                   </label>
+                  <div id="order-quote" class="quote-box" aria-live="polite"><p class="muted-text">輸入股票後會顯示即時五檔。</p></div>
 
                   <div class="form-row">
                     <div class="field">
                       <span>買賣方向</span>
                       <input id="order-side" type="hidden" value="BUY" />
                       <div class="segmented" role="group" aria-label="買賣方向">
-                        <button id="side-buy-btn" class="seg-btn active-buy" type="button">買進 (BUY)</button>
-                        <button id="side-sell-btn" class="seg-btn" type="button">賣出 (SELL)</button>
+                        <button id="side-buy-btn" class="seg-btn active-buy" type="button">買進</button>
+                        <button id="side-sell-btn" class="seg-btn" type="button">賣出</button>
                       </div>
                     </div>
-
                     <div class="field">
                       <span class="field-label-inline">交易單位 <button class="help-tip-btn" type="button" data-glossary="tw_trade_costs" aria-label="了解整張、零股與台股費稅">?</button></span>
                       <input id="order-lot-mode" type="hidden" value="odd" />
                       <div class="segmented" role="group" aria-label="交易單位">
-                        <button id="lot-mode-lot" class="seg-btn" type="button">整張 (1000股)</button>
-                        <button id="lot-mode-odd" class="seg-btn active-mode" type="button">零股 (1~999)</button>
+                        <button id="lot-mode-lot" class="seg-btn" type="button">整張</button>
+                        <button id="lot-mode-odd" class="seg-btn active-mode" type="button">零股</button>
                       </div>
                     </div>
                   </div>
 
                   <div class="form-row">
                     <label class="field">
-                      <span id="order-qty-label">委託股數 (零股 1~999)</span>
-                      <input id="order-qty" class="mono" type="number" min="1" max="999" step="1" value="100" required />
-                      <span id="order-qty-hint" class="field-hint mono">實際股數：100 股</span>
+                      <span id="order-qty-label">委託股數（零股 1~999）</span>
+                      <input id="order-qty" class="mono" type="number" min="1" max="999" step="1" value="10" required />
                     </label>
-                    <label class="field">
-                      <span class="field-label-inline">最新市價 (元) <span class="market-badge">市價防作弊立即成交</span></span>
-                      <input id="order-price" class="mono input-readonly" type="number" min="0.1" step="0.01" readonly required />
-                      <span class="field-hint">成交時一律以伺服器最新報價撮合</span>
-                    </label>
+                    <div class="field">
+                      <span class="field-label-inline">價格 <button class="help-tip-btn" type="button" data-glossary="order_type" aria-label="了解市價與限價">?</button></span>
+                      <input id="order-price-type" type="hidden" value="MARKET" />
+                      <div class="segmented" role="group" aria-label="價格類型">
+                        <button id="price-market-btn" class="seg-btn active-mode" type="button">市價</button>
+                        <button id="price-limit-btn" class="seg-btn" type="button">限價</button>
+                      </div>
+                      <input id="order-limit" class="mono hidden" type="number" min="0.01" step="any" placeholder="委託價（元）" aria-label="限價委託價" />
+                    </div>
                   </div>
 
-                  <div class="form-row">
+                  <div id="order-exits" class="form-row">
                     <label class="field">
-                      <span class="field-label-inline">自動停損價 (選填) <button class="help-tip-btn" type="button" data-glossary="stop_loss_profit" aria-label="了解停損與停利價">?</button></span>
-                      <input id="order-sl" class="mono" type="number" min="0.1" step="0.01" placeholder="建議買價 -5%" />
+                      <span class="field-label-inline">自動停損價（選填） <button class="help-tip-btn" type="button" data-glossary="stop_loss_profit" aria-label="了解停損與停利價">?</button></span>
+                      <input id="order-sl" class="mono" type="number" min="0.01" step="any" />
                     </label>
                     <label class="field">
-                      <span>自動停利價 (選填)</span>
-                      <input id="order-tp" class="mono" type="number" min="0.1" step="0.01" placeholder="例如買價 +10%" />
+                      <span>自動停利價（選填）</span>
+                      <input id="order-tp" class="mono" type="number" min="0.01" step="any" />
                     </label>
                   </div>
 
                   <div id="order-risk-preview" class="risk-preview" aria-live="polite"></div>
-
-                  <button class="btn btn-primary" type="submit">檢查風控並預覽下單</button>
+                  <button id="order-submit" class="btn btn-primary" type="submit" disabled>確認內容並下單</button>
                 </form>
-                <p id="order-feedback" class="feedback-msg"></p>
+                <p id="order-feedback" class="feedback-msg" role="status"></p>
               </section>
 
               <section class="panel">
                 <div class="panel-head">
                   <h2>目前模擬持倉</h2>
-                  <button id="btn-check-triggers" class="btn btn-ghost" type="button">掃描停損 / 停利</button>
+                  <span class="muted-text">停損／停利於盤中自動檢查，本程式需保持開啟</span>
                 </div>
                 <div class="table-wrap">
                   <table class="data-table">
@@ -388,7 +362,7 @@
                         <th>標的</th>
                         <th class="num">股數</th>
                         <th class="num">含費均價 / 現價</th>
-                        <th class="num">淨未實現損益</th>
+                        <th class="num">現在賣出淨損益</th>
                         <th class="num">停損 / 停利</th>
                       </tr>
                     </thead>
@@ -401,7 +375,7 @@
             <section class="panel" style="margin-top: 16px;">
               <div class="panel-head">
                 <div>
-                  <h2>委託與風控紀錄 (Blotter)</h2>
+                  <h2>委託與成交紀錄</h2>
                   <p class="muted-text">每筆成交皆記錄手續費、證交稅與已實現淨損益，並可事後補充復盤心得與心態標籤。</p>
                 </div>
               </div>
@@ -412,11 +386,11 @@
                       <th>時間</th>
                       <th>標的</th>
                       <th>動作</th>
-                      <th class="num">數量 × 市價</th>
+                      <th class="num">數量 × 價格</th>
                       <th class="num">手續費 / 稅</th>
                       <th class="num">已實現淨損益</th>
                       <th>狀態 / 心態與筆記</th>
-                      <th>復盤</th>
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody id="orders-body"></tbody>
@@ -470,7 +444,7 @@
                       <input id="acct-set-min-odd" class="mono" type="number" min="0" max="100" step="1" value="1" required />
                     </label>
                     <div class="field" style="justify-content: flex-end;">
-                      <span class="muted-text">台股公定費率 0.1425%；賣出證交稅個股 0.3% / ETF 0.1%。</span>
+                      <span class="muted-text">台股公定費率 0.1425%；賣出證交稅個股 0.3%、ETF 0.1%、債券 ETF 免稅。</span>
                     </div>
                   </div>
                   <button class="btn btn-primary" type="submit">儲存帳戶設定</button>
@@ -535,7 +509,7 @@
               <div class="panel-head panel-head-wrap">
                 <div>
                   <span class="eyebrow">CORPORATE ACTIONS · 除權息與配息</span>
-                  <h2>現金股利入帳明細與除權提醒</h2>
+                  <h2>現金股利與股票分割／配股</h2>
                 </div>
                 <button id="btn-sync-dividends" class="btn btn-primary btn-sm" type="button">同步除權息與股利</button>
               </div>
@@ -565,36 +539,24 @@
           <div class="trade-split">
             <section class="panel">
               <h2>條件式情境壓力測試</h2>
-              <p class="muted-text" style="margin-bottom: 14px;">調整大盤波動、量能與消息面假設，即時推估未來 5 個交易日可能區間。</p>
+              <p class="muted-text" style="margin-bottom: 14px;">用這檔股票最近約兩年與加權指數的實際連動，推算大盤漲跌時的對應價格。</p>
               <form id="forecast-form" class="form-stack">
                 <label class="field">
                   <span>選擇模擬標的</span>
                   <select id="forecast-symbol" required></select>
                 </label>
                 <label class="field">
-                  <span>假設大盤漲跌幅：<strong id="val-mkt" class="mono">0.0%</strong></span>
-                  <input id="forecast-mkt" type="range" min="-10" max="10" step="0.5" value="0" />
+                  <span>假設大盤 5 日漲跌：<strong id="val-mkt" class="mono">-5.0%</strong></span>
+                  <input id="forecast-mkt" type="range" min="-20" max="20" step="0.5" value="-5" />
                 </label>
-                <label class="field">
-                  <span>假設成交量倍數：<strong id="val-vol" class="mono">1.0 倍</strong></span>
-                  <input id="forecast-vol" type="range" min="0.5" max="3.0" step="0.1" value="1.0" />
-                </label>
-                <label class="field">
-                  <span>假設消息面情境</span>
-                  <select id="forecast-news">
-                    <option value="neutral">平穩無重大事件</option>
-                    <option value="positive">財報 / 產業利多</option>
-                    <option value="negative">總經 / 財報利空</option>
-                  </select>
-                </label>
-                <button class="btn btn-primary" type="submit">試算未來 5 日區間</button>
+                <button class="btn btn-primary" type="submit">試算對應價格</button>
               </form>
             </section>
 
             <section class="panel">
-              <h2>未來 5 日預估區間</h2>
+              <h2>歷史連動對應的價格區間</h2>
               <div id="forecast-result" class="forecast-box">
-                <p class="muted-text">請在左側設定假設條件並點擊「試算未來 5 日區間」。</p>
+                <p class="muted-text">請在左側設定假設條件並點擊「試算對應價格」。</p>
               </div>
             </section>
           </div>
@@ -602,10 +564,10 @@
           <section class="panel" style="margin-top: 16px;">
             <div class="panel-head">
               <div>
-                <h2>真實走勢回測驗證 (Reality Check)</h2>
-                <p class="muted-text">以歷史滾動視窗對比本系統建議與後續 5 個交易日實際漲跌吻合度。</p>
+                <h2>這套規則過去有沒有用？（5 年歷史回測）</h2>
+                <p class="muted-text">收盤後看到狀態、隔天開盤才進出，扣除手續費與證交稅、計入股利。點任一列看走勢對照。</p>
               </div>
-              <button id="btn-run-reality-check" class="btn btn-ghost" type="button">重新統計回測</button>
+              <button id="btn-run-reality-check" class="btn btn-ghost" type="button">重新計算</button>
             </div>
             <div id="reality-summary" class="reality-summary"></div>
             <div class="table-wrap">
@@ -613,12 +575,32 @@
                 <thead>
                   <tr>
                     <th>標的</th>
-                    <th class="num">方向訊號數</th>
-                    <th class="num">5 日方向命中率</th>
-                    <th class="num">平均訊號報酬</th>
+                    <th class="num">照規則進出</th>
+                    <th class="num">直接抱著</th>
+                    <th class="num">最大回撤（規則 / 抱著）</th>
+                    <th class="num">交易次數 / 勝率</th>
+                    <th class="num">持股時間</th>
                   </tr>
                 </thead>
                 <tbody id="reality-body"></tbody>
+              </table>
+            </div>
+            <div id="reality-chart"></div>
+            <h3 style="margin: 18px 0 8px;">各狀態出現後，隔天開盤買進抱 5 日的平均結果</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>狀態</th>
+                    <th class="num">樣本數</th>
+                    <th class="num">平均報酬</th>
+                    <th class="num">和任意一天買相比</th>
+                    <th class="num">扣成本後</th>
+                    <th class="num">上漲比例</th>
+                    <th>統計上可信？</th>
+                  </tr>
+                </thead>
+                <tbody id="states-body"></tbody>
               </table>
             </div>
           </section>
@@ -630,7 +612,7 @@
             <div class="panel-head">
               <div>
                 <h2>定時排程設定 (台北時間)</h2>
-                <p class="muted-text">直接選擇每天執行時間或盤中輪詢頻率，系統會於開啟期間自動依表執行。</p>
+                <p class="muted-text">程式開啟期間依表執行；盤中即時報價另外自動更新，不需排程。</p>
               </div>
             </div>
             <div class="table-wrap">
@@ -681,7 +663,7 @@
       </div>
       <p id="modal-summary" class="modal-summary"></p>
       <div class="loss-highlight">
-        <span>本次估算最大可能虧損（價差）</span>
+        <span>最大可能虧損（含費稅）</span>
         <strong id="modal-max-loss" class="mono">--</strong>
       </div>
       <div id="modal-cost-breakdown" class="modal-cost-box"></div>

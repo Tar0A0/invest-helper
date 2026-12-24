@@ -250,7 +250,7 @@ body {
   gap: 10px;
 }
 
-.source-control, .live-control {
+.live-control {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -299,13 +299,6 @@ body {
   background: var(--accent-tint);
 }
 
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--down);
-}
-.status-dot.mock { background: var(--warn); }
 
 .source-select {
   border: none;
@@ -895,28 +888,10 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 .seg-btn.active-sell { background: var(--down-bg); color: var(--down); border: 1px solid var(--down-border); }
 .seg-btn.active-mode { background: var(--accent-tint); color: var(--accent); border: 1px solid var(--border); }
 
-.input-readonly {
-  background: var(--surface-subtle) !important;
-  color: var(--text) !important;
-  cursor: default;
-}
-
 .field-hint {
   font-size: 0.74rem;
   font-weight: 500;
   color: var(--muted);
-}
-
-.market-badge {
-  display: inline-block;
-  margin-left: 4px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 0.7rem;
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-tint);
-  border: 1px solid var(--border);
 }
 
 .btn-danger-ghost {
@@ -1190,14 +1165,6 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 .split-notice-box ul {
   margin: 0;
   padding-left: 18px;
-}
-
-.pos-split-note {
-  display: block;
-  margin-top: 3px;
-  font-size: 0.72rem;
-  color: var(--warn);
-  font-weight: 600;
 }
 
 /* Classes Tab */
@@ -1559,32 +1526,6 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
   flex-wrap: wrap;
 }
 
-/* Reality Check Extra Plain Metrics */
-.reality-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.reality-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 3px 8px;
-  font-size: 0.78rem;
-  color: var(--text);
-}
-
-.reality-chip strong {
-  font-family: var(--font-mono);
-  font-weight: 600;
-}
-
 /* Order Pre-Trade Live Risk Preview Strip */
 .risk-preview {
   background: var(--surface-subtle);
@@ -1604,15 +1545,6 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 
 .risk-preview.risk-state-warn {
   border-color: var(--warn-border);
-}
-
-.risk-preview-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 0.75rem;
-  font-weight: 700;
-  color: var(--muted);
 }
 
 .risk-preview-grid {
@@ -1635,25 +1567,6 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 .risk-metric strong {
   font-size: 0.92rem;
   font-weight: 600;
-}
-
-.risk-bar-track {
-  height: 5px;
-  background: var(--border);
-  border-radius: 3px;
-  overflow: hidden;
-  position: relative;
-}
-
-.risk-bar-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 3px;
-  transition: width 140ms ease;
-}
-
-.risk-bar-fill.over-limit {
-  background: var(--up);
 }
 
 .risk-notes {
@@ -1788,7 +1701,7 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 @media (max-width: 960px) {
   .guide-steps { grid-template-columns: 1fr; }
   .perf-kpi-row { grid-template-columns: repeat(2, 1fr); }
-  .app-shell { grid-template-columns: 1fr; }
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .sidebar {
     position: static;
     height: auto;
@@ -1804,7 +1717,7 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
   .account-strip { grid-template-columns: repeat(2, 1fr); }
   .strip-cell:nth-child(2) { border-right: none; }
   .strip-cell:nth-child(1), .strip-cell:nth-child(2) { border-bottom: 1px solid var(--border); }
-  .overview-split, .classes-split { grid-template-columns: 1fr; }
+  .overview-split, .classes-split { grid-template-columns: minmax(0, 1fr); }
   .inspector-panel { position: static; }
 }
 
@@ -1820,3 +1733,26 @@ input:not([type="checkbox"]):not([type="range"]), select:not(.source-select) {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* 即時五檔、K 線、持倉停損編輯 */
+.hidden { display: none !important; }
+.mono-pill.is-open { color: var(--info); border-color: var(--info-border); background: var(--info-bg); }
+.banner p { margin: 0; }
+.banner p + p { margin-top: 6px; }
+.tag-PENDING { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+.tag-CANCELLED, .tag-EXPIRED { color: var(--muted); background: var(--surface-subtle); border-color: var(--border); }
+.price-chart { margin: 12px 0; min-height: 200px; }
+.price-chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
+.chart-readout { margin: 0 0 4px; font-size: 0.74rem; color: var(--muted); }
+.quote-box { padding: 11px 13px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px; }
+.quote-box p { margin: 0; }
+.quote-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.quote-levels { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 8px; font-size: 0.8rem; }
+.quote-levels ol { list-style: none; margin: 4px 0 0; padding: 0; }
+.quote-levels li { display: flex; justify-content: space-between; }
+.exit-edit { display: grid; gap: 4px; justify-items: end; }
+.exit-input { width: 84px; padding: 4px 6px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+#reality-chart { margin-top: 14px; }
+.trade-split > *, .overview-split > *, .classes-split > * { min-width: 0; }
+@media (min-width: 1100px) { #subtab-order .trade-split { grid-template-columns: 2fr 3fr; } }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.db.database import get_connection
+
+logger = logging.getLogger(__name__)
 
 JobCallable = Callable[[], int | tuple[str, int, str | None]]
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -24,6 +28,12 @@ def _validate_cron_expr(expr: str) -> None:
     parts = expr.strip().split()
     if len(parts) != 5:
         raise ValueError(f"Cron 表達式必須剛好包含 5 個欄位（分 時 日 月 週），收到：{expr!r}")
+    for part, (low, high) in zip(parts, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))):
+        for token in part.split(","):
+            match = re.fullmatch(r"(?:\*|(\d+)(?:-(\d+))?)(?:/(\d+))?", token)
+            nums = [int(n) for n in match.groups()[:2] if n is not None] if match else []
+            if not match or any(not low <= n <= high for n in nums) or nums != sorted(nums) or match.group(3) == "0":
+                raise ValueError(f"Cron 欄位「{part}」不正確（允許範圍 {low}-{high}）")
 
 
 def _cron_field_matches(field: str, value: int, min_val: int, max_val: int, *, is_dow: bool = False) -> bool:
@@ -97,12 +107,11 @@ class JobRunResult:
 
 
 class TaskScheduler:
-    """排程管理器：整合 SQLite 排程設定、執行日誌寫入與 APScheduler 背景排程。"""
+    """排程管理器：SQLite 排程設定、執行日誌與內建背景迴圈。"""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._jobs: dict[str, JobCallable] = {}
-        self._bg_scheduler: Any = None
         self._loop_stop = threading.Event()
         self._loop_thread: threading.Thread | None = None
         self._last_fired_minute: dict[str, str] = {}
@@ -348,47 +357,8 @@ class TaskScheduler:
         finally:
             conn.close()
 
-    def start_background(self) -> None:
-        """啟動 APScheduler 背景排程器，依 schedule_configs 載入啟用中的任務。"""
-        # shortcut: 使用單機記憶體內 BackgroundScheduler；若未來部署多 Worker 需改用分散式鎖或 Celery
-        from apscheduler.schedulers.background import BackgroundScheduler
-        from apscheduler.triggers.cron import CronTrigger
-
-        if self._bg_scheduler is not None and self._bg_scheduler.running:
-            return
-
-        scheduler = BackgroundScheduler(timezone="Asia/Taipei")
-        conn = get_connection(self.db_path)
-        try:
-            configs = conn.execute(
-                "SELECT job_name, cron_expr FROM schedule_configs WHERE enabled = 1;"
-            ).fetchall()
-        finally:
-            conn.close()
-
-        for cfg in configs:
-            job_name = cfg["job_name"]
-            if job_name in self._jobs:
-                scheduler.add_job(
-                    self.run_job,
-                    trigger=CronTrigger.from_crontab(cfg["cron_expr"]),
-                    args=[job_name, "scheduled"],
-                    id=job_name,
-                    replace_existing=True,
-                )
-
-        scheduler.start()
-        self._bg_scheduler = scheduler
-
-    def stop_background(self) -> None:
-        """安全關閉背景排程器。"""
-        if self._bg_scheduler is not None and self._bg_scheduler.running:
-            self._bg_scheduler.shutdown(wait=False)
-            self._bg_scheduler = None
-
     def start_builtin_loop(self, *, poll_interval_sec: float = 20.0) -> None:
         """啟動零依賴內建 Cron 排程迴圈（台北時間 UTC+8），隨網站常駐自動執行。"""
-        # shortcut: 內建純 Python 單進程 Cron 排程迴圈（UTC+8），隨網站啟動自動執行每日與盤中即時更新；關機或停服時可改以 Windows 工作排程器執行 python -m app.adapters.yahoo_class
         if self._loop_thread is not None and self._loop_thread.is_alive():
             return
 
@@ -424,7 +394,7 @@ class TaskScheduler:
                                 daemon=True,
                             ).start()
                 except Exception:  # noqa: BLE001 - 排程守護迴圈不可因單次讀取失敗而終止
-                    pass
+                    logger.exception("排程迴圈發生錯誤")
 
                 self._loop_stop.wait(poll_interval_sec)
 

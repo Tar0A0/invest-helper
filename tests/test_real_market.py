@@ -12,8 +12,6 @@ from pathlib import Path
 from app.adapters.base import Quote
 from app.adapters.yahoo import YahooFinanceAdapter, parse_yahoo_chart_payload
 from app.core.broker import get_latest_prices
-from app.core.reality_check import evaluate_strategy_accuracy
-from app.core.strategy import run_strategy_and_save
 from app.core.validator import save_validated_quotes, validate_quotes
 from app.db.database import get_connection, init_db
 
@@ -88,51 +86,32 @@ class RealMarketTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_yahoo_adapter_partial_failure(self) -> None:
-        def fake_opener(req, timeout=10.0):  # noqa: ARG001
-            if "BAD" in req.full_url:
+    def test_fetch_history_retries_once_then_reports_failure(self) -> None:
+        urls: list[str] = []
+
+        def flaky(req, timeout=10.0):  # noqa: ARG001
+            urls.append(req.full_url)
+            if len(urls) == 1 or "BAD" in req.full_url:
                 raise ConnectionError("network error")
-            data = json.dumps(_make_chart_payload([100.0, 101.0, 102.0])).encode("utf-8")
-            return io.BytesIO(data)
+            return io.BytesIO(json.dumps(_make_chart_payload([100.0, 101.0, 102.0])).encode("utf-8"))
 
-        adapter = YahooFinanceAdapter(opener=fake_opener)
-        quotes = adapter.fetch_quotes(["2330.TW", "BAD.TW"])
-        self.assertEqual(len(quotes), 3)
-        self.assertIn("BAD.TW", adapter.last_errors)
+        adapter = YahooFinanceAdapter(opener=flaky)
+        quotes, actions = adapter.fetch_history("2330.TW")
+        self.assertEqual((len(quotes), actions, len(urls)), (3, [], 2))
+        self.assertIn("events=div,splits", urls[0])
+        with self.assertRaises(ConnectionError):
+            adapter.fetch_history("BAD.TW")
+        self.assertEqual(len(urls), 4)
 
-    def test_source_isolation_and_reality_check(self) -> None:
+    def test_prices_ignore_leftover_mock_rows(self) -> None:
         conn = get_connection(self.db_path)
         try:
             base = datetime(2026, 9, 1, tzinfo=timezone.utc)
-            # 寫入 35 筆緩漲後回檔的 yahoo 報價與價格截然不同的 mock 報價
-            yahoo_quotes = []
-            price = 500.0
-            for i in range(35):
-                price = round(price * (1.012 if i % 4 != 3 else 0.985), 2)
-                yahoo_quotes.append(
-                    Quote("2330.TW", base + timedelta(days=i), price, price * 1.01, price * 0.99, price, 20000 + i * 1000, "yahoo")
-                )
-            mock_quotes = [
-                Quote("2330.TW", base + timedelta(days=34), 999.0, 1005.0, 995.0, 999.0, 10000, "mock")
-            ]
-
-            save_validated_quotes(conn, validate_quotes(yahoo_quotes, now=base + timedelta(days=40)))
-            save_validated_quotes(conn, validate_quotes(mock_quotes, now=base + timedelta(days=40)))
-
-            latest_yahoo = get_latest_prices(conn, source="yahoo")
-            latest_mock = get_latest_prices(conn, source="mock")
-            self.assertAlmostEqual(latest_yahoo["2330.TW"], yahoo_quotes[-1].close)
-            self.assertAlmostEqual(latest_mock["2330.TW"], 999.0)
-
-            processed = run_strategy_and_save(conn, {"2330.TW": "台積電"}, source="yahoo")
-            self.assertEqual(processed, 1)
-
-            rc = evaluate_strategy_accuracy(conn, {"2330.TW": "台積電"}, source="yahoo", horizon_days=5)
-            self.assertEqual(rc["source"], "yahoo")
-            self.assertGreater(rc["total_samples"], 0)
-            self.assertGreaterEqual(rc["accuracy_pct"], 0.0)
-            self.assertLessEqual(rc["accuracy_pct"], 100.0)
-            self.assertTrue(bool(rc["calibration_hint"]))
+            real = [Quote("2330.TW", base, 500.0, 505.0, 495.0, 500.0, 20000, "yahoo")]
+            fake = [Quote("2330.TW", base + timedelta(days=1), 999.0, 1005.0, 995.0, 999.0, 10000, "mock")]
+            save_validated_quotes(conn, validate_quotes(real, now=base + timedelta(days=40)))
+            save_validated_quotes(conn, validate_quotes(fake, now=base + timedelta(days=40)))
+            self.assertAlmostEqual(get_latest_prices(conn)["2330.TW"], 500.0)
         finally:
             conn.close()
 

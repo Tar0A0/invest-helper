@@ -18,6 +18,7 @@ from app.adapters.yahoo_class import (
 )
 from app.core.scheduler import cron_matches
 from app.db.database import get_connection, init_db
+from tests.fakes import FakeRealtime, FakeYahoo, taipei
 from app.web import create_server
 
 SAMPLE_CLASS_HTML = """
@@ -160,8 +161,9 @@ class YahooClassTest(unittest.TestCase):
             db_path=self.db_path,
             host="127.0.0.1",
             port=0,
-            adapter_seed=42,
-            default_source="mock",
+            yahoo_adapter=FakeYahoo(),
+            realtime_adapter=FakeRealtime(),
+            clock=lambda: taipei(10),
             class_scraper=scraper,
         )
         base_url = f"http://127.0.0.1:{server.server_address[1]}"

@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import io
-import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.adapters.yahoo import YahooFinanceAdapter, parse_yahoo_events_payload
+from app.adapters.yahoo import parse_yahoo_events_payload
 from app.core.risk_guard import OrderRequest, RiskGuard
 from app.core.trading_rules import (
     MINDSET_TAGS,
@@ -139,9 +137,9 @@ class TradingRulesTest(unittest.TestCase):
         self.assertEqual(by_tag["fomo_chase"]["win_rate_pct"], 0.0)
         self.assertEqual(by_tag["fomo_chase"]["total_pnl"], -6000.0)
         self.assertIn("怕錯過追高", summary["insight"])
-        self.assertIn("系統白話建議", summary["insight"])
+        self.assertIn("看系統趨勢狀態", summary["insight"])
 
-    def test_parse_yahoo_events_and_fetch_corporate_actions(self) -> None:
+    def test_parse_yahoo_events(self) -> None:
         # 1718236800 UTC = 2024-06-13T00:00:00Z -> 台北 2024-06-13
         # 1718208000 UTC = 2024-06-12T16:00:00Z -> 台北 2024-06-13（驗證台北時區轉換）
         payload = {
@@ -179,35 +177,12 @@ class TradingRulesTest(unittest.TestCase):
         self.assertEqual(actions[1]["amount"], 3.5)
         self.assertIsNone(actions[1]["ratio_text"])
 
-        # 測試批次抓取：驗證 URL 帶 events=div,splits 且單檔失敗不中斷整批
-        seen_urls: list[str] = []
-
-        def fake_opener(req, timeout=10.0):  # noqa: ARG001
-            seen_urls.append(req.full_url)
-            if "BAD.TW" in req.full_url:
-                raise ConnectionError("network down")
-            return io.BytesIO(json.dumps(payload).encode("utf-8"))
-
-        adapter = YahooFinanceAdapter(opener=fake_opener)
-        fetched = adapter.fetch_corporate_actions(["2330.TW", "BAD.TW"], range_str="2y")
-        self.assertEqual(len(fetched), 3)
-        self.assertIn("BAD.TW", adapter.last_errors)
-        self.assertTrue(any("events=div,splits" in u and "range=2y" in u for u in seen_urls))
-
     def test_risk_guard_multi_account_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / "multi_acct_risk.db"
             init_db(db_path)
             conn = get_connection(db_path)
             try:
-                # 若資料表尚未包含 account_id（舊版 schema），先補上欄位以測試多帳戶隔離行為
-                order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders);").fetchall()}
-                if "account_id" not in order_cols:
-                    conn.execute("ALTER TABLE orders ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;")
-                lock_cols = {r["name"] for r in conn.execute("PRAGMA table_info(risk_lockouts);").fetchall()}
-                if "account_id" not in lock_cols:
-                    conn.execute("ALTER TABLE risk_lockouts ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;")
-
                 guard = RiskGuard()
                 now = datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc)
                 order = OrderRequest("2330.TW", "BUY", 5, 1000.0, stop_loss_price=950.0, confirmed_by_user=True)
@@ -219,9 +194,10 @@ class TradingRulesTest(unittest.TestCase):
                         now=now + timedelta(minutes=idx * 5), account_id=1,
                     )
                     self.assertTrue(res.allowed)
-                    guard.record_order(
-                        conn, order, status="FILLED", max_loss_estimate=res.max_loss_estimate,
-                        now=now + timedelta(minutes=idx * 5), account_id=1,
+                    conn.execute(
+                        "INSERT INTO orders (symbol, side, order_type, quantity, price, status, created_at) "
+                        "VALUES ('2330.TW', 'BUY', 'MANUAL', 5, 1000, 'FILLED', ?);",
+                        ((now + timedelta(minutes=idx * 5)).strftime("%Y-%m-%dT%H:%M:%SZ"),),
                     )
 
                 res_acct1_locked = guard.evaluate_order(
