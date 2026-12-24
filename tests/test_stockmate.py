@@ -302,6 +302,32 @@ class AppTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.service.buy("2412.TW", bad)
 
+    def test_predictions_are_fixed_and_checked_when_due(self):
+        self.service.watch("2412.TW")
+        self.now = at("2026-12-10T15:00")
+        past = [b for b in bars(300) if b[0] <= "2026-12-10"]
+        with patch.object(sources, "fetch_history", return_value=(past, {})):
+            self.service.stock("2412.TW")
+            self.service._track_predictions()
+        made = self.service.store.rows("SELECT * FROM predictions WHERE symbol = '2412.TW' ORDER BY days")
+        self.assertEqual([(p["day"], p["days"], p["due"]) for p in made], [("2026-12-10", d, None) for d in (5, 20, 60)])
+        self.service.unwatch("2412.TW")
+
+        self.now = at("2026-12-24T15:00")
+        self.service._track_predictions()  # 資料還停在 12-10，不可以補記
+        self.assertEqual(len(self.service.store.rows("SELECT DISTINCT day FROM predictions")), 1)
+        self.service._tried.clear()
+        split = [(d, *(x / 2 for x in prices), v) for d, *prices, v in bars(300)]  # 期間內一股分割成兩股
+        with patch.object(sources, "fetch_history", return_value=(split, {})):
+            self.service._update_history()
+        self.service._track_predictions()
+        done = self.service.store.rows("SELECT * FROM predictions WHERE symbol = '2412.TW' ORDER BY days")
+        expected = {b[0]: b[4] for b in bars(300)}
+        self.assertEqual((done[0]["due"], done[0]["low"], done[1]["due"]), ("2026-12-17", made[0]["low"], None))
+        self.assertAlmostEqual(done[0]["actual"], expected["2026-12-17"], places=2)
+        span = self.service.track_record()["spans"][5]
+        self.assertEqual(span["checked"], sum(1 for p in self.service.store.rows("SELECT * FROM predictions WHERE days = 5 AND due IS NOT NULL")))
+
     def test_http(self):
         port = self.serve()
         self.assertEqual(self.call(port, "GET", "/")[0], 200)

@@ -29,6 +29,7 @@ SYMBOL = re.compile(r"\^TWII|\d{4,6}[A-Z]?\.(TW|TWO)")
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parent
 UPDATED = 3  # 結束代碼：程式改版，請 __main__ 重開
+TRACKED = (5, 20, 60)
 RETRY_SECONDS = 1800  # 資料來源還沒更新時，多久再試一次
 
 
@@ -81,7 +82,7 @@ class Service:
         while True:
             self.wake.clear()
             for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
-                                ("歷史股價", self._update_history), ("類股", self._update_sectors),
+                                ("歷史股價", self._update_history), ("類股", self._update_sectors), ("預測成績", self._track_predictions),
                                 ("準確度檢驗", self._update_study), ("程式", self._apply_new_code)):
                 try:
                     step()
@@ -141,7 +142,8 @@ class Service:
                 failed.append(symbol)
 
         with ThreadPoolExecutor(3) as pool:
-            list(pool.map(one, self._symbols()[1:]))
+            waiting = [r["symbol"] for r in self.store.rows("SELECT DISTINCT symbol FROM predictions WHERE due IS NULL")]
+            list(pool.map(one, dict.fromkeys([*self._symbols()[1:], *waiting])))  # 移出自選的也要對完答案，成績才不會挑過
         if failed:
             raise RuntimeError("、".join(failed))
 
@@ -151,6 +153,30 @@ class Service:
         stale = not updated or datetime.fromisoformat(updated) < settled <= now()
         if stale and self._due("sectors", RETRY_SECONDS):
             self.refresh_sectors()
+
+    def _track_predictions(self) -> None:
+        """每個交易日收盤後記下自選股的價格區間，之後不再更改；到期時和實際收盤價比對。"""
+        settled = last_settled_day(now(), self.holidays).isoformat()
+        rows = []
+        for symbol in [INDEX, *(w["symbol"] for w in self.watchlist())]:
+            cached = self._cache.get(symbol)
+            if cached and cached[2]["as_of"] == settled and cached[2]["verdict"]:  # 資料落後時不記，避免變成事後預測
+                r = cached[2]
+                rows += [(symbol, settled, f["days"], r["close"], f["low"], f["high"]) for f in r["forecast"] if f["days"] in TRACKED]
+        with self.store.db() as c:
+            c.executemany("INSERT OR IGNORE INTO predictions (symbol, day, days, close, low, high) VALUES (?, ?, ?, ?, ?, ?)", rows)
+        for p in self.store.rows("SELECT * FROM predictions WHERE due IS NULL"):
+            later = self.store.rows("SELECT day, close FROM bars WHERE symbol = ? AND day >= ? ORDER BY day LIMIT ?", (p["symbol"], p["day"], p["days"] + 1))
+            if len(later) == p["days"] + 1 and later[0]["day"] == p["day"]:
+                actual = later[-1]["close"] * p["close"] / later[0]["close"]  # 期間內若分割，換算回預測當時的價格
+                with self.store.db() as c:
+                    c.execute("UPDATE predictions SET due = ?, actual = ? WHERE symbol = ? AND day = ? AND days = ?",
+                              (later[-1]["day"], round(actual, 2), p["symbol"], p["day"], p["days"]))
+
+    def track_record(self) -> dict[str, Any]:
+        spans = {r["days"]: r for r in self.store.rows(
+            "SELECT days, COUNT(*) AS made, COUNT(due) AS checked, COALESCE(SUM(actual BETWEEN low AND high), 0) AS hits FROM predictions GROUP BY days")}
+        return {"since": self.store.rows("SELECT MIN(day) AS d FROM predictions")[0]["d"], "spans": spans}
 
     def _update_study(self) -> None:
         """每週收盤後重做一次，用另一個行程計算，畫面不會變慢。"""
@@ -302,7 +328,7 @@ class Service:
 
     def backtest(self, symbol: str) -> dict[str, Any]:
         series, result = self.analysis(check_symbol(symbol))
-        return {"name": self.name_of(symbol), "backtest": series.backtest(), "study": self.study}
+        return {"name": self.name_of(symbol), "backtest": series.backtest(), "study": self.study, "record": self.track_record()}
 
     def search(self, text: str) -> list[dict[str, str]]:
         text = text.strip().upper()

@@ -390,7 +390,7 @@ async function loadProof() {
   const symbol = state.symbol;
   setText($("bt-h"), ""); setText($("bt-text"), "計算中"); $("curve").replaceChildren();
   try {
-    const { name, study: s, backtest: b } = await api(`/api/backtest?symbol=${encodeURIComponent(symbol)}`, { timeout: 45000 });
+    const { name, study: s, backtest: b, record } = await api(`/api/backtest?symbol=${encodeURIComponent(symbol)}`, { timeout: 45000 });
     if (symbol !== state.symbol) return;
     setText($("proof-lead"), proofLead(s));
     const signed = (v, unit) => `${v > 0 ? "+" : ""}${v}${unit}`;
@@ -401,6 +401,12 @@ async function loadProof() {
     setText($("study-note"), `${s.stocks} 檔股票，${s.from} 到 ${s.to}，含息，每週自動重新檢驗。最大跌幅的中位數，照規則是 ${s.rule_drawdown_pct}%，一直抱著是 ${s.hold_drawdown_pct}%。這些都是現在仍在交易的股票，沒有算進已下市的，所以報酬偏樂觀。`);
     $("hits").replaceChildren(...[["5", "一週後"], ["20", "一個月後"], ["60", "三個月後"]].map(([h, t]) =>
       el("div", {}, el("span", {}, t), el("b", {}, `${s.forecast_hit_pct[h]}%`))));
+    $("record").replaceChildren(...[[5, "一週後"], [20, "一個月後"], [60, "三個月後"]].map(([days, t]) => {
+      const r = record.spans[days] || { made: 0, checked: 0, hits: 0 };
+      return el("div", {}, el("span", {}, t), el("b", {}, r.checked ? `${Math.round(r.hits / r.checked * 100)}%` : "還沒到期"),
+        el("small", {}, r.checked ? `${r.checked} 筆到期，${r.hits} 筆落在範圍內` : `已記下 ${r.made} 筆`));
+    }));
+    setText($("record-note"), record.since ? `從 ${record.since} 開始記錄自選股與加權指數。同一天的股票常一起漲跌，累積幾個月後數字才有參考價值。` : "下次收盤後開始記錄。");
     setText($("bt-h"), `${name}：照規則進出和一直抱著`);
     if (!b) { setText($("bt-text"), "歷史太短，無法回測。"); return; }
     setText($("bt-text"), `${b.from} 到 ${b.to}，照規則買進 ${b.trades} 次，報酬 ${signed(b.rule.return_pct, "%")}，中途最多跌 ${b.rule.drawdown_pct}%；一直抱著報酬 ${signed(b.hold.return_pct, "%")}，中途最多跌 ${b.hold.drawdown_pct}%。已算股利、手續費與證交稅。`);
