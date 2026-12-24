@@ -183,6 +183,19 @@ class LLMTest(unittest.TestCase):
         missing = [c["title"] for c in r["checks"] if not c["ok"]]
         self.assertIn(f"還沒達到的條件共 {len(missing)} 個" if missing else "所有條件都達到了", text)
 
+    def test_facts_use_the_users_own_buy_price(self):
+        r = report(Series("2330.TW", bars(700), {}, market_trend(bars(700, seed=2)))) | {"close": 95, "stop": 77}
+        held = {"price": 100, "stop": 90, "rights": None}
+        for change, expected in (({}, "還沒跌到，照原本的計畫先不用賣"), ({"stop": 95}, "已經跌到停損價，照原本的計畫該考慮賣出")):
+            text = llm.facts("台積電", r | {"held": held | change}, None)
+            self.assertIn("買進價 100，現在 95，賠 5.0%", text)
+            self.assertIn(expected, text)
+            self.assertNotIn("77", text.replace("177", ""))  # 不可以同時出現新買進的人的停損價
+        text = llm.facts("台積電", r | {"held": held | {"stop": 0, "rights": "2026-12-28"}}, None)
+        self.assertIn("重新記一次", text)
+        self.assertNotIn("賠 5.0%", text)  # 除權後舊的買進價不能拿來算賺賠
+        self.assertIn("停損價（跌到這裡就先賣掉）：77", llm.facts("台積電", r | {"held": None}, None))
+
     @unittest.skipUnless(os.name == "nt", "用 Windows 內建的簡轉繁")
     def test_simplified_characters_are_converted(self):
         self.assertEqual(llm.traditional("落在这个範圍，有风险，台積電 80%"), "落在這個範圍，有風險，台積電 80%")
@@ -329,6 +342,15 @@ class AppTest(unittest.TestCase):
             self.service.quotes = {"2412.TW": self.quote("2412.TW", 1, "2026-12-29")}
             self.service._check_stops()
             self.assertEqual(sent.call_count, 2)
+        with patch("stockmate.service.notify") as sent:  # 買進價填錯再改，當天要能重新通知
+            self.now = at("2026-12-30T10:00")
+            self.service.quotes = {"2412.TW": self.quote("2412.TW", 150, "2026-12-30")}
+            self.service.buy("2412.TW", 200)
+            self.service._check_stops()
+            self.service.buy("2412.TW", 100)
+            self.service.quotes = {"2412.TW": self.quote("2412.TW", 70, "2026-12-30")}
+            self.service._check_stops()
+            self.assertEqual(sent.call_count, 2)
         for bad in (0, -1, None, "100", float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 self.service.buy("2412.TW", bad)
@@ -352,6 +374,9 @@ class AppTest(unittest.TestCase):
         with patch.object(sources, "fetch_history", return_value=(split, {})):
             self.service._update_history()
         self.service._track_predictions()
+        with patch.object(self.service.store, "rows", wraps=self.service.store.rows) as query:
+            self.service._track_predictions()
+            self.assertFalse([c for c in query.call_args_list if "FROM bars" in c.args[0]])  # 沒有新股價就不重查
         done = self.service.store.rows("SELECT * FROM predictions WHERE symbol = '2412.TW' ORDER BY days")
         expected = {b[0]: b[4] for b in bars(300)}
         self.assertEqual((done[0]["due"], done[0]["low"], done[1]["due"]), ("2026-12-17", made[0]["low"], None))
@@ -366,6 +391,19 @@ class AppTest(unittest.TestCase):
         for when, expected in (("2026-12-24T20:00", {"2330.TW": "punish"}), ("2026-12-29T20:00", {"2330.TW": "punish"}), ("2026-12-30T20:00", {})):
             self.now = at(when)
             self.assertEqual({s: w["kind"] for s, w in self.service.warnings().items()}, expected, when)
+
+    def test_notice_stays_until_that_market_publishes_a_new_list(self):
+        def add(*rows):
+            with self.service.store.db() as c:
+                c.executemany("INSERT INTO warnings VALUES (?, 'notice', ?, ?, '')", [(s, d, d) for s, d in rows])
+        add(("2412.TW", "2026-12-23"), ("5483.TWO", "2026-12-23"))
+        self.now = at("2026-12-24T14:30")  # 收盤了，今天的名單還沒公布
+        self.assertEqual(set(self.service.warnings()), {"2412.TW", "5483.TWO"})
+        add(("2330.TW", "2026-12-24"))  # 上市的先公布
+        self.assertEqual(set(self.service.warnings()), {"2330.TW", "5483.TWO"})
+        with self.service.store.db() as c:
+            c.executemany("INSERT INTO picks VALUES (?, '', 1, 1, 1, 1)", [("2330.TW",), ("2412.TW",)])
+        self.assertEqual([p["symbol"] for p in self.service.today()["picks"]], ["2412.TW"])  # 選股後才公布的也要拿掉
 
     def test_exdate_notice_and_stop_adjustment(self):
         self.service.holidays = {"2026-12-25": "行憲紀念日"}
@@ -385,6 +423,20 @@ class AppTest(unittest.TestCase):
             with self.service.store.db() as c:
                 c.execute("INSERT INTO dividends VALUES ('2412.TW', '2026-12-28', 4.0)")
             self.assertEqual(self.service.holdings()["2412.TW"]["dividends"], 4)  # 兩個來源都有時不重複扣
+
+    def test_stock_dividend_asks_for_a_new_price_instead_of_a_stop_alert(self):
+        self.service.buy("2412.TW", 100)
+        with self.service.store.db() as c:
+            c.execute("INSERT INTO exdates VALUES ('2412.TW', '2026-12-28', '權息', 1)")
+        with patch("stockmate.service.notify") as sent:
+            for day in ("28", "29"):  # 隔天股價仍是除權後的價格，也不能誤報
+                self.now = at(f"2026-12-{day}T10:00")
+                self.service.quotes = {"2412.TW": self.quote("2412.TW", 60, f"2026-12-{day}")}
+                self.service._check_stops()
+            self.assertEqual([c.args[0] for c in sent.call_args_list], ["2412.TW 除權，請重新記買進價"])
+            self.service.buy("2412.TW", 70)
+            self.service._check_stops()
+            self.assertEqual(sent.call_args.args[0], "2412.TW 跌到停損價")
 
     def test_scan_lists_only_matching_stocks_once_a_day(self):
         names = ["1001.TW", "1002.TW", "1003.TW", "1004.TW", "0050.TW"]
@@ -410,6 +462,46 @@ class AppTest(unittest.TestCase):
             self.service._scan()
         self.assertEqual(len(self.service.today()["picks"]), 2)  # 抓不到時保留上次的結果
 
+    def test_failure_stays_visible_until_the_step_really_succeeds(self):
+        with patch.object(sources, "WARNING_URLS", {("TWSE", "notice"): ""}), patch.object(sources, "fetch_exdates", side_effect=OSError("down")), \
+                patch.object(sources, "fetch_warnings", side_effect=OSError("down")), patch.object(sources, "fetch_all_sectors", return_value=iter([])):
+            steps = (("警示", self.service._update_warnings), ("除權息", self.service._update_exdates))
+            self.service._run(*steps)
+            self.service._run(*steps)  # 還沒到重試時間，只是跳過
+            self.assertEqual(set(self.service.errors), {"警示", "除權息"})
+        self.service._tried.clear()
+        self.service._run(*steps)
+        self.assertEqual(self.service.errors, {})
+
+    def test_changed_verdicts_are_sent_in_one_notice_per_day(self):
+        for symbol in (INDEX, "2330.TW", "2317.TW"):
+            series, result = self.service.analysis(symbol) and self.service._cache[symbol][1:]
+            result["verdict"], series.verdicts[-2] = (AVOID, ENTER) if symbol != "2317.TW" else (ENTER, ENTER)
+        with patch("stockmate.service.notify") as sent:
+            self.service._notify_changes()
+            self.service._notify_changes()
+        self.assertEqual(sent.call_count, 1)
+        self.assertIn("台積電：「可以考慮買」變成「先不要買」", sent.call_args.args[1])
+        self.assertNotIn("鴻海", sent.call_args.args[1])
+
+    def test_late_index_does_not_look_like_a_falling_market(self):
+        late = {"on": True}
+        def fetch(symbol, years=10):
+            return ([b for b in bars(300, drift=0.004) if symbol != INDEX or not late["on"] or b[0] < "2026-12-24"], {})
+        with self.service.store.db() as c:
+            c.execute("INSERT INTO sectors VALUES ('a', '上市', 'x', 1, 1, 1, 0, '2026-12-24T14:40:00+08:00')")
+            c.execute("INSERT INTO sector_stocks VALUES ('a', '1001.TW', 'x', 1, 1, 9)")
+        with patch.object(sources, "fetch_history", side_effect=fetch):
+            market = {c["key"]: c["ok"] for c in self.service.analysis("2330.TW")[1]["checks"]}["market"]
+            self.assertTrue(market)  # 先沿用前一天的大盤，不可以當成轉弱
+            self.service._scan()
+            self.assertIsNone(self.service.today()["scan"])  # 等大盤資料到了才選股
+            late["on"] = False
+            self.service._tried.clear()
+            self.service.analysis(INDEX)
+            self.service._scan()
+            self.assertEqual(self.service.today()["scan"]["scanned"], 1)
+
     def test_digest_is_written_once_from_computed_facts(self):
         with self.service.store.db() as c:
             c.execute("DELETE FROM watchlist WHERE symbol != '2330.TW'")
@@ -428,17 +520,27 @@ class AppTest(unittest.TestCase):
         self.service._write_digest()
         self.assertEqual((self.service.today()["digest"], self.service.today()["digest_error"]), (None, "沒開"))
         self.service._tried.clear()
-        with patch.object(llm, "stream", return_value=iter(["今天", "目標 98765"])) as ask:
+        with patch.object(llm, "stream", side_effect=lambda _: iter(["今天", "目標 98765"])) as ask:
             self.service._write_digest()
             self.service._tried.clear()
             self.service._write_digest()
             self.assertEqual(ask.call_count, 1)
             with self.service.store.db() as c:
                 c.execute("DELETE FROM digests")
+            self.service.watch("2412.TW")  # 停牌：沒有當天的資料
+            self.service.analysis("2412.TW")[1]["as_of"] = "2026-12-23"
+            for when, total in (("15:59", 1), ("16:00", 2)):
+                self.now = at(f"2026-12-24T{when}")
+                self.service._tried.clear()
+                self.service._write_digest()
+                self.assertEqual(ask.call_count, total, when)
+            self.service.unwatch("2412.TW")
+            with self.service.store.db() as c:
+                c.execute("DELETE FROM digests")
             with patch.object(self.service, "_summary", return_value=(["x"], [])):
                 self.service._tried.clear()
                 self.service._write_digest()
-            self.assertEqual(ask.call_count, 1)  # 沒有變化就不叫 AI
+            self.assertEqual(ask.call_count, 2)  # 沒有變化就不叫 AI
             with self.service.store.db() as c:
                 c.execute("INSERT INTO digests VALUES ('2026-12-24', '今天目標 98765', '[\"98765\"]')")
         today = self.service.today()

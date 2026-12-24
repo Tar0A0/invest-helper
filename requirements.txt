@@ -1,1 +1,1 @@
-# 只使用 Python 3.12 標準函式庫，不需要安裝任何套件：python -m app.web
+# 只使用 Python 3.12 標準函式庫，不需要安裝任何套件：python -m stockmate

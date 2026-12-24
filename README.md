@@ -42,7 +42,8 @@ AI 是選用功能：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull 
 - 盤中約每 20 秒更新報價；14:05 後納入當天日線並重算判斷、校正價格區間；14:30 後更新類股。
 - 在個股頁記下買進價後，盤中跌到停損價會跳出 Windows 通知，每檔每天最多一次。停損價在記下時固定，紀錄只存在 `data/market.db`。
 - 約每兩小時更新證交所與櫃買中心公布的注意股、處置股，查到時在清單與個股頁警告。
-- 約每兩小時更新除權息日期，自選股除權息的前一個交易日會跳出通知；停損價會自動扣掉已除息的現金股利。
+- 約每兩小時更新除權息日期，自選股除權息的前一個交易日會跳出通知；停損價會自動扣掉已除息的現金股利。除權（發股票）後舊的停損價不準，會暫停停損提醒，並通知你重新記買進價。
+- 收盤後自選股的判斷有改變時，跳出一則 Windows 通知，每天最多一次。
 - 每個交易日收盤後記下自選股的價格區間，5、20、60 個交易日後自動和實際股價比對，成績在「判斷準不準」。
 - 每週收盤後重做一次準確度檢驗，存在 `data/study.json`。
 - 當掉會自動重開。`stockmate/` 裡的程式改了會自動套用，網頁也會自己重新整理；新程式無法載入時繼續用舊的。
@@ -60,8 +61,9 @@ AI 是選用功能：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull 
 ```
 python -m unittest tests.test_stockmate
 python -m stockmate.study
+python -m tests.ai_exam
 ```
 
-第二行重新檢驗規則並更新 `stockmate/study.json`，改了 `stockmate/analysis.py` 的規則就要重跑。資料存在 `data/market.db`，刪掉會重新抓取，但自選股的增減也會不見。
+第二行重新檢驗規則並更新 `stockmate/study.json`，改了 `stockmate/analysis.py` 的規則就要重跑。第三行是本機 AI 的考卷（約兩分鐘），換模型或改 `stockmate/llm.py` 的提示後用來看有沒有變差。資料存在 `data/market.db`，刪掉會重新抓取，但自選股的增減也會不見。
 
-`app/` 與其他 `tests/` 是舊版（含模擬下單），新版沒有用到；`data/stockmate.db` 是舊版資料，新版只在第一次啟動時讀取自選股。
+`data/stockmate.db` 是舊版資料，只在第一次啟動時讀取自選股。

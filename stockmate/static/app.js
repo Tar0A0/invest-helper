@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 const INDEX = "^TWII";
 const VERDICT = { enter: "可以考慮買", wait: "先等等", avoid: "先不要買" };
 const WARNING = { notice: "注意股", punish: "處置股" };
-const state = { symbol: INDEX, report: null, live: null, bars: 120, sectors: [], group: null, sectorStamp: null };
+const state = { symbol: INDEX, report: null, live: null, bars: 120, sectors: [], group: null };
 
 // ---------------------------------------------------------------- 共用
 
@@ -142,7 +142,8 @@ function renderWatch() {
   if (!$("watch").disabled) setText($("watch"), mine ? "移出自選" : "加入自選");
   const held = state.live?.holdings[state.symbol];
   $("buy").hidden = !!held || state.symbol === INDEX; $("held").hidden = !held;
-  if (held) setText($("held").firstElementChild, `你在 ${held.day} 記下買進價 ${price(held.price)}，停損價固定在 ${price(held.stop)}${held.dividends ? `（已扣掉除息的 ${fmt(held.dividends, 4)} 元）` : ""}。跌到時會跳出 Windows 通知，股伴要開著才有用。`);
+  if (held?.rights) setText($("held").firstElementChild, `${held.rights} 除權，股價按比例下降是正常的。舊的停損價已經不準，停損提醒先暫停：請按「已賣出，停止提醒」清掉紀錄，再用券商 App 上調整後的成本價重新記一次。`);
+  else if (held) setText($("held").firstElementChild, `你在 ${held.day} 記下買進價 ${price(held.price)}，停損價固定在 ${price(held.stop)}${held.dividends ? `（已扣掉除息的 ${fmt(held.dividends, 4)} 元）` : ""}。跌到時會跳出 Windows 通知，股伴要開著才有用。`);
 }
 $("watch").addEventListener("click", () => run($("watch"), "處理中", async () => {
   const mine = state.live.watchlist.some((w) => w.symbol === state.symbol);

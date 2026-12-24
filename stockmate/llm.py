@@ -126,7 +126,10 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None, question: 
     lines.append("80% 機會的意思：10 次大約有 8 次落在區間裡，2 次會超出去，可能更高也可能更低")
     lines += [f"{spans[f['days']]}的幅度：如果漲，通常漲 {f['rise_pct']}%；如果跌，通常跌 {abs(f['fall_pct'])}%。會漲還是會跌無法預測" for f in r["forecast"]
               if f["days"] in spans and f["rise_pct"] is not None and f["fall_pct"] is not None]
-    lines.append(f"停損價（跌到這裡就先賣掉）：{r['stop']}（離收盤 {r['stop_pct']}%，依最近 14 個交易日的平均波動算出），單檔最多放總資金的 {r['max_position_pct']}%")
+    held = r.get("held")
+    if not held:  # 已經買的人有自己的停損價，兩個都給會混淆
+        lines.append(f"停損價（跌到這裡就先賣掉）：{r['stop']}（離收盤 {r['stop_pct']}%，依最近 14 個交易日的平均波動算出）")
+    lines.append(f"單檔最多放總資金的 {r['max_position_pct']}%")
     for number, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(萬|元|塊)", question):  # 模型心算會錯，先替它算好
         if (money := float(number.replace(",", "")) * (10000 if unit == "萬" else 1)) >= 10000:  # 更小的多半是股價
             most = money * r["max_position_pct"] / 100
@@ -137,6 +140,19 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None, question: 
         # 只給一個平均數：再附上「任何一天買進」的平均時，模型會挑比較好看的那個回答
         lines.append(f"這檔過去出現同樣判斷後一個月：平均{'賺' if mean >= 0 else '賠'} {abs(mean)}%，{past['up_pct']}% 的時候上漲，{100 - past['up_pct']}% 的時候沒有漲，"
                      f"{'比' if mean > every['mean_pct'] else '沒有比'}隨便挑一天買的平均好")
+    if held and held["rights"]:
+        lines.append(f"使用者已經買了這檔，但 {held['rights']} 除權（公司發股票，股價按比例下降是正常的），當初記的買進價和停損價都不準了。"
+                     "問到賺賠或該不該賣，都要回答：現在無法判斷，請先用券商 App 上調整後的成本價重新記一次買進價")
+    elif held:
+        now_price = quote["price"] if quote and quote["price"] else r["close"]
+        gain = (now_price / held["price"] - 1) * 100
+        lines.append(f"使用者已經買了這檔，買進價 {held['price']:g}，現在 {now_price:g}，{'賺' if gain >= 0 else '賠'} {abs(gain):.1f}%（還沒算手續費、稅和股利）")
+        if now_price <= held["stop"]:
+            lines.append(f"使用者的計畫：停損價是 {held['stop']:g}，現在已經跌到停損價，照原本的計畫該考慮賣出")
+        else:
+            lines.append(f"使用者的計畫：停損價是 {held['stop']:g}，現在還沒跌到，照原本的計畫先不用賣；跌到 {held['stop']:g} 就該考慮賣出")
+    if held:
+        lines.append("上面的「判斷」和條件是給還沒買的人看的，不可以用來回答該不該賣；該不該賣只看這裡寫的使用者的狀況")
     return "\n".join(lines)
 
 
