@@ -139,7 +139,7 @@ function renderWatch() {
   if (!$("watch").disabled) setText($("watch"), mine ? "移出自選" : "加入自選");
   const held = state.live?.holdings[state.symbol];
   $("buy").hidden = !!held || state.symbol === INDEX; $("held").hidden = !held;
-  if (held) setText($("held").firstElementChild, `你在 ${held.day} 記下買進價 ${price(held.price)}，停損價固定在 ${price(held.stop)}。跌到時會跳出 Windows 通知，股伴要開著才有用。`);
+  if (held) setText($("held").firstElementChild, `你在 ${held.day} 記下買進價 ${price(held.price)}，停損價固定在 ${price(held.stop)}${held.dividends ? `（已扣掉除息的 ${fmt(held.dividends, 4)} 元）` : ""}。跌到時會跳出 Windows 通知，股伴要開著才有用。`);
 }
 $("watch").addEventListener("click", () => run($("watch"), "處理中", async () => {
   const mine = state.live.watchlist.some((w) => w.symbol === state.symbol);
@@ -189,6 +189,9 @@ function renderReport() {
       : `注意股，${w.start} 公布：最近股價或成交量異常，風險比較高。點開看交易所的說明。`);
     setText($("warning").children[1], w.text);
   }
+  const x = r.exdate;
+  $("exdate").hidden = !x;
+  if (x) setText($("exdate"), `${x.day} 除${x.kind}：當天股價會先扣掉${x.cash ? `每股 ${fmt(x.cash, 4)} 元股利` : "要發的股利或股票（金額還沒公布）"}，看起來下跌是正常的，不是大跌。`);
   const title = !ok ? "資料不足，無法判斷" : r.verdict === "enter" ? (w ? `條件雖然符合，但它是${WARNING[w.kind]}，先不要買` : "條件都符合，可以考慮分批買")
     : r.verdict === "wait" ? "先等等，還有條件沒符合" : "先不要買";
   const why = !ok ? r.reason : r.verdict === "enter" ? `全部條件都符合。分批買就是把錢分幾次投入，不要一次買完。買了之後跌破 ${price(r.stop)}，就該考慮賣出。`

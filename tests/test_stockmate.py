@@ -105,6 +105,12 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(sources.parse_warnings("TPEX", "punish", tpex), [("3259.TWO", "punish", "2026-12-24", "2026-12-31", "x")])
         self.assertEqual(sources.parse_warnings("TWSE", "notice", {"stat": "OK"}), [])
 
+    def test_exdates(self):
+        twse = {"data": [["116年01月07日", "0056", "高股息", "息", "0", "0", "0", "<p>待公告</p>"], ["115年12月28日", "2412", "中華電", "權息", "0", "0", "0", "1.50000000"]]}
+        self.assertEqual(sources.parse_exdates("TWSE", twse), [("0056.TW", "2027-01-07", "息", None), ("2412.TW", "2026-12-28", "權息", 1.5)])
+        tpex = [{"ExRrightsExDividendDate": "1151215", "SecuritiesCompanyCode": "00942B", "ExRrightsExDividend": "除息", "CashDividend": "0.06200000"}]
+        self.assertEqual(sources.parse_exdates("TPEX", tpex), [("00942B.TWO", "2026-12-15", "息", 0.062)])
+
 
 class AnalysisTest(unittest.TestCase):
     def setUp(self):
@@ -179,7 +185,7 @@ class AppTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.now = at("2026-12-24T15:00")
-        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(sources, "fetch_warnings", return_value=[]),
+        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(sources, "fetch_warnings", return_value=[]), patch.object(sources, "fetch_exdates", return_value=[]),
                   patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s: (bars(300), {}))):
             p.start()
             self.addCleanup(p.stop)
@@ -345,6 +351,25 @@ class AppTest(unittest.TestCase):
         for when, expected in (("2026-12-24T20:00", {"2330.TW": "punish"}), ("2026-12-29T20:00", {"2330.TW": "punish"}), ("2026-12-30T20:00", {})):
             self.now = at(when)
             self.assertEqual({s: w["kind"] for s, w in self.service.warnings().items()}, expected, when)
+
+    def test_exdate_notice_and_stop_adjustment(self):
+        self.service.holidays = {"2026-12-25": "行憲紀念日"}
+        self.service.buy("2412.TW", 100)
+        stop = self.service.holdings()["2412.TW"]["stop"]
+        rows = [("2412.TW", "2026-12-28", "息", 4.0), ("9999.TW", "2026-12-28", "息", 1.0)]
+        with patch.object(sources, "fetch_exdates", return_value=rows), patch("stockmate.service.notify") as sent:
+            self.service._update_exdates()
+            self.service._update_exdates()
+            self.assertEqual(sent.call_count, 1)  # 12-28 是下一個交易日；沒有自選的不通知
+            self.assertEqual(self.service.holdings()["2412.TW"]["stop"], stop)
+            self.now = at("2026-12-28T10:00")
+            self.assertEqual(self.service.holdings()["2412.TW"]["stop"], round(stop - 4, 2))
+            self.service.quotes = {"2412.TW": self.quote("2412.TW", stop - 1, "2026-12-28")}
+            self.service._check_stops()
+            self.assertEqual(sent.call_count, 1)  # 只是扣掉股利，不算跌破
+            with self.service.store.db() as c:
+                c.execute("INSERT INTO dividends VALUES ('2412.TW', '2026-12-28', 4.0)")
+            self.assertEqual(self.service.holdings()["2412.TW"]["dividends"], 4)  # 兩個來源都有時不重複扣
 
     def test_http(self):
         port = self.serve()

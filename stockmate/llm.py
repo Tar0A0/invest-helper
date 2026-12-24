@@ -93,6 +93,8 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None) -> str:
     if w := r.get("warning"):
         lines.append(f"警示：交易所在 {w['start']} 公布為注意股，代表最近股價或成交量異常，風險較高" if w["kind"] == "notice"
                      else f"警示：這檔是處置股（{w['start']} 到 {w['end']}），交易所限制買賣，想賣時不一定能馬上賣掉，風險很高")
+    if e := r.get("exdate"):
+        lines.append(f"除{e['kind']}日：{e['day']}，當天股價會先扣掉{'每股 %g 元股利' % e['cash'] if e['cash'] else '要發的股利或股票（金額還沒公布）'}，看起來下跌是正常的")
     if not r["verdict"]:
         return "\n".join([*lines, f"判斷：無法判斷，{r['reason']}"])
     lines.append(f"判斷：{LABELS[r['verdict']]}（從 {r['since']} 開始），收盤價 {r['close']}")

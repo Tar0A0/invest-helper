@@ -217,6 +217,20 @@ def fetch_warnings(market: str, kind: str) -> list[tuple[str, str, str, str, str
     return parse_warnings(market, kind, json.loads(fetch(WARNING_URLS[market, kind], timeout=15)))
 
 
+def parse_exdates(market: str, payload: Any) -> list[tuple[str, str, str, float | None]]:
+    """（代號, 除權息日, 息／權／權息, 每股現金股利；尚未公告時為 None）"""
+    if market == "TWSE":
+        rows = [(f"{r[1]}.TW", r[0], r[3], r[7]) for r in payload.get("data") or []]
+    else:
+        rows = [(f"{r['SecuritiesCompanyCode']}.TWO", r["ExRrightsExDividendDate"], r["ExRrightsExDividend"].replace("除", ""), r["CashDividend"]) for r in payload]
+    return [(symbol, days[0], kind, _num(cash)) for symbol, day, kind, cash in rows if (days := _roc_dates(day))]
+
+
+def fetch_exdates() -> list[tuple[str, str, str, float | None]]:
+    urls = {"TWSE": "https://www.twse.com.tw/rwd/zh/exRight/TWT48U?response=json", "TPEX": "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"}
+    return [row for market, url in urls.items() for row in parse_exdates(market, json.loads(fetch(url, timeout=15)))]
+
+
 # ---------------------------------------------------------------- 類股
 
 SECTOR_PAGE = "https://tw.stock.yahoo.com/class"

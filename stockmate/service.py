@@ -83,7 +83,7 @@ class Service:
             self.wake.clear()
             for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
                                 ("歷史股價", self._update_history), ("類股", self._update_sectors), ("預測成績", self._track_predictions),
-                                ("注意股與處置股", self._update_warnings),
+                                ("注意股與處置股", self._update_warnings), ("除權息", self._update_exdates),
                                 ("準確度檢驗", self._update_study), ("程式", self._apply_new_code)):
                 try:
                     step()
@@ -155,14 +155,35 @@ class Service:
         if stale and self._due("sectors", RETRY_SECONDS):
             self.refresh_sectors()
 
-    def _update_warnings(self) -> None:
-        if not self._due("warnings", 7200):
-            return
+    def _every_two_hours(self, key: str, load: Any) -> Any:
+        if not self._due(key, 7200):
+            return None
         try:
-            rows = [w for market, kind in sources.WARNING_URLS for w in sources.fetch_warnings(market, kind)]
+            return load()
         except Exception:
-            self._tried["warnings"] += RETRY_SECONDS - 7200  # 失敗時早一點再試
+            self._tried[key] += RETRY_SECONDS - 7200  # 失敗時早一點再試
             raise
+
+    def _update_exdates(self) -> None:
+        rows = self._every_two_hours("exdates", sources.fetch_exdates)
+        today = now().date()
+        if rows is not None:
+            with self.store.db() as c:
+                c.execute("DELETE FROM exdates WHERE day > ?", (today.isoformat(),))  # 日期可能更改，未來的整批換掉
+                c.executemany("INSERT OR REPLACE INTO exdates VALUES (?, ?, ?, ?)", rows)
+        following = today + timedelta(days=1)
+        while not is_trading_day(following, self.holidays):
+            following += timedelta(days=1)
+        mine = {*(w["symbol"] for w in self.watchlist()), *self.holdings()}
+        for r in self.store.rows("SELECT * FROM exdates WHERE day = ?", (following.isoformat(),)):
+            if r["symbol"] in mine:
+                self._alert_once(f"ex {r['symbol']} {r['day']}", f"{self.name_of(r['symbol'])} {r['day'][5:]} 除{r['kind']}",
+                                 f"當天股價會先扣掉{f'每股 {r["cash"]:g} 元股利' if r['cash'] else '要發的股利或股票'}，看起來下跌是正常的，不是大跌。")
+
+    def _update_warnings(self) -> None:
+        rows = self._every_two_hours("warnings", lambda: [w for market, kind in sources.WARNING_URLS for w in sources.fetch_warnings(market, kind)])
+        if rows is None:
+            return
         with self.store.db() as c:
             c.executemany("INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?, ?)", rows)
             c.execute("DELETE FROM warnings WHERE end < ?", ((now().date() - timedelta(days=30)).isoformat(),))
@@ -301,7 +322,15 @@ class Service:
         return self.store.rows("SELECT symbol, name FROM watchlist ORDER BY id")
 
     def holdings(self) -> dict[str, dict[str, Any]]:
-        return {r["symbol"]: r for r in self.store.rows("SELECT * FROM holdings")}
+        """買進紀錄。停損價會扣掉買進後已除息的現金股利，否則除息日會誤報。"""
+        today = now().date().isoformat()
+        out = {}
+        for h in self.store.rows("SELECT * FROM holdings"):
+            args = (h["symbol"], h["day"], today)
+            cash = {r["day"]: r["cash"] or 0 for r in self.store.rows("SELECT day, cash FROM exdates WHERE symbol = ? AND day > ? AND day <= ?", args)}
+            cash |= {r["day"]: r["amount"] for r in self.store.rows("SELECT day, amount FROM dividends WHERE symbol = ? AND day > ? AND day <= ?", args)}
+            out[h["symbol"]] = h | {"stop": round(h["stop"] - sum(cash.values()), 2), "dividends": round(sum(cash.values()), 4)}
+        return out
 
     def buy(self, symbol: str, price: Any) -> None:
         """記下買進價並固定停損價，只用來提醒。"""
@@ -343,7 +372,8 @@ class Service:
                 self.quotes = {**self.quotes, **sources.fetch_quotes([symbol])}
             except (OSError, ValueError) as exc:
                 log.warning("%s 報價抓取失敗：%s", symbol, exc)  # 沒有即時價仍可分析
-        return self.analysis(symbol)[1] | {"name": self.name_of(symbol), "warning": self.warnings().get(symbol)}
+        return self.analysis(symbol)[1] | {"name": self.name_of(symbol), "warning": self.warnings().get(symbol),
+                                         "exdate": next(iter(self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day >= ? ORDER BY day LIMIT 1", (symbol, now().date().isoformat()))), None)}
 
     def backtest(self, symbol: str) -> dict[str, Any]:
         series, result = self.analysis(check_symbol(symbol))
