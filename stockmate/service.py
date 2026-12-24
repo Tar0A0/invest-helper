@@ -83,6 +83,7 @@ class Service:
             self.wake.clear()
             for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
                                 ("歷史股價", self._update_history), ("類股", self._update_sectors), ("預測成績", self._track_predictions),
+                                ("注意股與處置股", self._update_warnings),
                                 ("準確度檢驗", self._update_study), ("程式", self._apply_new_code)):
                 try:
                     step()
@@ -153,6 +154,24 @@ class Service:
         stale = not updated or datetime.fromisoformat(updated) < settled <= now()
         if stale and self._due("sectors", RETRY_SECONDS):
             self.refresh_sectors()
+
+    def _update_warnings(self) -> None:
+        if not self._due("warnings", 7200):
+            return
+        try:
+            rows = [w for market, kind in sources.WARNING_URLS for w in sources.fetch_warnings(market, kind)]
+        except Exception:
+            self._tried["warnings"] += RETRY_SECONDS - 7200  # 失敗時早一點再試
+            raise
+        with self.store.db() as c:
+            c.executemany("INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?, ?)", rows)
+            c.execute("DELETE FROM warnings WHERE end < ?", ((now().date() - timedelta(days=30)).isoformat(),))
+
+    def warnings(self) -> dict[str, dict[str, Any]]:
+        """目前有效的警示：處置到結束日為止，注意股以最近一個交易日公布的為準。同時有兩種時以處置為主。"""
+        rows = self.store.rows("SELECT * FROM warnings WHERE (kind = 'notice' AND start >= ?) OR (kind = 'punish' AND end >= ?) ORDER BY kind, start",
+                               (last_settled_day(now(), self.holidays).isoformat(), now().date().isoformat()))
+        return {r["symbol"]: r for r in rows}
 
     def _track_predictions(self) -> None:
         """每個交易日收盤後記下自選股的價格區間，之後不再更改；到期時和實際收盤價比對。"""
@@ -304,10 +323,10 @@ class Service:
             c.execute("DELETE FROM holdings WHERE symbol = ?", (check_symbol(symbol),))
 
     def live(self) -> dict[str, Any]:
-        rows = []
+        rows, warnings = [], self.warnings()
         for item in [{"symbol": INDEX, "name": "加權指數"}, *self.watchlist()]:
             cached = self._cache.get(item["symbol"])
-            rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"]})
+            rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"], "warning": warnings.get(item["symbol"], {}).get("kind")})
         return {"session": self.session(), "watchlist": rows, "holdings": self.holdings(), "quotes": {s: asdict(q) for s, q in self.quotes.items()},
                 "sector_job": self.sector_job, "errors": list(self.errors.values()), "version": self.version()}
 
@@ -324,7 +343,7 @@ class Service:
                 self.quotes = {**self.quotes, **sources.fetch_quotes([symbol])}
             except (OSError, ValueError) as exc:
                 log.warning("%s 報價抓取失敗：%s", symbol, exc)  # 沒有即時價仍可分析
-        return self.analysis(symbol)[1] | {"name": self.name_of(symbol)}
+        return self.analysis(symbol)[1] | {"name": self.name_of(symbol), "warning": self.warnings().get(symbol)}
 
     def backtest(self, symbol: str) -> dict[str, Any]:
         series, result = self.analysis(check_symbol(symbol))

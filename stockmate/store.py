@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS holdings (symbol TEXT PRIMARY KEY, day TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS predictions (
     symbol TEXT, day TEXT, days INTEGER, close REAL, low REAL, high REAL, due TEXT, actual REAL,
     PRIMARY KEY (symbol, day, days)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS warnings (symbol TEXT, kind TEXT, start TEXT, end TEXT, text TEXT, PRIMARY KEY (symbol, kind, start)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS holidays (day TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sectors (

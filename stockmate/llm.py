@@ -90,6 +90,9 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None) -> str:
     lines = [f"股票：{name}（{r['symbol']}）", f"資料日期：{r['as_of']} 收盤"]
     if quote and quote["price"]:
         lines.append(f"最新報價：{quote['price']}（{quote['time'][:16].replace('T', ' ')}）")
+    if w := r.get("warning"):
+        lines.append(f"警示：交易所在 {w['start']} 公布為注意股，代表最近股價或成交量異常，風險較高" if w["kind"] == "notice"
+                     else f"警示：這檔是處置股（{w['start']} 到 {w['end']}），交易所限制買賣，想賣時不一定能馬上賣掉，風險很高")
     if not r["verdict"]:
         return "\n".join([*lines, f"判斷：無法判斷，{r['reason']}"])
     lines.append(f"判斷：{LABELS[r['verdict']]}（從 {r['since']} 開始），收盤價 {r['close']}")

@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const INDEX = "^TWII";
 const VERDICT = { enter: "可以考慮買", wait: "先等等", avoid: "先不要買" };
+const WARNING = { notice: "注意股", punish: "處置股" };
 const state = { symbol: INDEX, report: null, live: null, bars: 120, sectors: [], group: null, sectorStamp: null };
 
 // ---------------------------------------------------------------- 共用
@@ -70,7 +71,7 @@ function renderList() {
     const [, px, vd, ch] = row.children, q = state.live.quotes[item.symbol], c = change(q);
     setText(px, q ? price(q.price ?? q.prev_close) : "");
     const held = state.live.holdings[item.symbol], broken = held && q?.price && q.price <= held.stop;
-    setText(vd, broken ? "跌到停損價" : item.verdict ? VERDICT[item.verdict] : item.as_of ? "資料不足" : "分析中");
+    setText(vd, broken ? "跌到停損價" : `${item.verdict ? VERDICT[item.verdict] : item.as_of ? "資料不足" : "分析中"}${item.warning ? `，${WARNING[item.warning]}` : ""}`);
     vd.className = `vd ${broken ? "broken" : item.verdict || ""}`;
     setText(ch, c == null ? "" : pct(c));
     ch.className = `ch ${tone(c)}`;
@@ -180,7 +181,15 @@ function renderReport() {
   const r = state.report, ok = !!r.verdict;
   setText($("name"), r.name); $("report").hidden = false;
   const missing = ok ? r.checks.filter((c) => !c.ok) : [];
-  const title = !ok ? "資料不足，無法判斷" : r.verdict === "enter" ? "條件都符合，可以考慮分批買"
+  const w = r.warning;
+  $("warning").hidden = !w; $("warning").open = false;
+  if (w) {
+    $("warning").className = `notice ${w.kind}`;
+    setText($("warning").children[0], w.kind === "punish" ? `處置股，${w.start} 到 ${w.end}：交易異常，交易所限制買賣，想賣時不一定能馬上賣掉。新手不要碰。`
+      : `注意股，${w.start} 公布：最近股價或成交量異常，風險比較高。點開看交易所的說明。`);
+    setText($("warning").children[1], w.text);
+  }
+  const title = !ok ? "資料不足，無法判斷" : r.verdict === "enter" ? (w ? `條件雖然符合，但它是${WARNING[w.kind]}，先不要買` : "條件都符合，可以考慮分批買")
     : r.verdict === "wait" ? "先等等，還有條件沒符合" : "先不要買";
   const why = !ok ? r.reason : r.verdict === "enter" ? `全部條件都符合。分批買就是把錢分幾次投入，不要一次買完。買了之後跌破 ${price(r.stop)}，就該考慮賣出。`
     : `${r.verdict === "avoid" && !missing.some((c) => c.key === "liquid") ? "這檔半年來在下跌。" : ""}要等：${missing.map((c) => c.need).join("；")}。`;

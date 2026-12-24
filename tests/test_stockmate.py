@@ -96,6 +96,16 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(sources.fetch_sector_stocks(";sectorId=1"), [("1101.TW", "台泥", 24.25, -3.41, 215.5)])
 
 
+    def test_warnings(self):
+        twse = {"data": [[1, "115/12/17", "1795", "美時", 1, "連續三次", "115/12/18～115/12/24", "第一次處置", "處置原因\n處置期間", ""]]}
+        self.assertEqual(sources.parse_warnings("TWSE", "punish", twse), [("1795.TW", "punish", "2026-12-18", "2026-12-24", "處置原因 處置期間")])
+        notice = {"data": [[1, "2412", "中華電", "1", "累積漲幅達35%", "115.12.24", "0.51", "-"]]}
+        self.assertEqual(sources.parse_warnings("TWSE", "notice", notice), [("2412.TW", "notice", "2026-12-24", "2026-12-24", "累積漲幅達35%")])
+        tpex = [{"Date": "1151223", "SecuritiesCompanyCode": "3259", "DispositionPeriod": "1151224~1151231", "DisposalCondition": "x"}]
+        self.assertEqual(sources.parse_warnings("TPEX", "punish", tpex), [("3259.TWO", "punish", "2026-12-24", "2026-12-31", "x")])
+        self.assertEqual(sources.parse_warnings("TWSE", "notice", {"stat": "OK"}), [])
+
+
 class AnalysisTest(unittest.TestCase):
     def setUp(self):
         self.bars = bars(700)
@@ -169,7 +179,7 @@ class AppTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.now = at("2026-12-24T15:00")
-        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"),
+        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(sources, "fetch_warnings", return_value=[]),
                   patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s: (bars(300), {}))):
             p.start()
             self.addCleanup(p.stop)
@@ -327,6 +337,14 @@ class AppTest(unittest.TestCase):
         self.assertAlmostEqual(done[0]["actual"], expected["2026-12-17"], places=2)
         span = self.service.track_record()["spans"][5]
         self.assertEqual(span["checked"], sum(1 for p in self.service.store.rows("SELECT * FROM predictions WHERE days = 5 AND due IS NOT NULL")))
+
+    def test_warnings_expire(self):
+        rows = [("2330.TW", "notice", "2026-12-24", "2026-12-24", "a"), ("2330.TW", "punish", "2026-12-24", "2026-12-29", "b"), ("2412.TW", "notice", "2026-12-23", "2026-12-23", "c")]
+        with patch.object(sources, "WARNING_URLS", {("TWSE", "notice"): ""}), patch.object(sources, "fetch_warnings", return_value=rows):
+            self.service._update_warnings()
+        for when, expected in (("2026-12-24T20:00", {"2330.TW": "punish"}), ("2026-12-29T20:00", {"2330.TW": "punish"}), ("2026-12-30T20:00", {})):
+            self.now = at(when)
+            self.assertEqual({s: w["kind"] for s, w in self.service.warnings().items()}, expected, when)
 
     def test_http(self):
         port = self.serve()

@@ -181,6 +181,42 @@ def fetch_official_month(symbol: str, month: str) -> list[Bar]:
     return parse_official_month(symbol, json.loads(fetch(url)))
 
 
+# ---------------------------------------------------------------- 注意股與處置股
+
+
+def _roc_dates(text: Any) -> list[str]:
+    """民國日期（1151224、115/12/24、115.12.24、116年01月07日）→ ISO。"""
+    return [f"{int(y) + 1911}-{m}-{d}" for y, m, d in re.findall(r"(?<!\d)(1\d\d)\D?(\d\d)\D?(\d\d)(?!\d)", str(text))]
+
+
+def parse_warnings(market: str, kind: str, payload: Any) -> list[tuple[str, str, str, str, str]]:
+    """（代號, notice 或 punish, 開始日, 結束日, 交易所原文）"""
+    suffix = {"TWSE": ".TW", "TPEX": ".TWO"}[market]
+    if market == "TWSE":
+        columns = (1, 4, 5) if kind == "notice" else (2, 8, 6)
+        rows = [[row[i] for i in columns] for row in payload.get("data") or []]
+    else:
+        keys = ("TradingInformation", "Date") if kind == "notice" else ("DisposalCondition", "DispositionPeriod")
+        rows = [[row["SecuritiesCompanyCode"], *(row[k] for k in keys)] for row in payload]
+    out = []
+    for code, text, period in rows:
+        if code and (days := _roc_dates(period)):
+            out.append((f"{code}{suffix}", kind, days[0], days[-1], re.sub(r"\s+", " ", str(text)).strip()))
+    return out
+
+
+WARNING_URLS = {
+    ("TWSE", "notice"): "https://www.twse.com.tw/rwd/zh/announcement/notice?response=json",
+    ("TWSE", "punish"): "https://www.twse.com.tw/rwd/zh/announcement/punish?response=json",
+    ("TPEX", "notice"): "https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information",
+    ("TPEX", "punish"): "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information",
+}
+
+
+def fetch_warnings(market: str, kind: str) -> list[tuple[str, str, str, str, str]]:
+    return parse_warnings(market, kind, json.loads(fetch(WARNING_URLS[market, kind], timeout=15)))
+
+
 # ---------------------------------------------------------------- 類股
 
 SECTOR_PAGE = "https://tw.stock.yahoo.com/class"
