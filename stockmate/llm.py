@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -17,15 +18,16 @@ DOTENV = Path(__file__).resolve().parents[1] / ".env"
 LABELS = {"enter": "可以考慮買", "wait": "先等等", "avoid": "先不要買"}
 _open = build_opener(ProxyHandler({})).open  # 不走系統代理，否則內容可能先離開這台電腦
 
-SYSTEM = """你是台股分析助理，用繁體中文對一般投資人說話。
-只能使用「資料」裡的數字，不可自行計算或補充資料以外的數字、新聞、財報、法人動向。引用價格區間時，要用資料裡同一個期間的那一行。資料沒有的就說「我沒有這項資料」。
-「判斷」由固定規則算出，你負責說明，不可改變或推翻它。未來漲跌方向無法預測，只能說價格區間；不可保證獲利。
-聽的人是第一次接觸股票的新手：不要用專有名詞，非用不可時馬上用一句白話解釋。
-直接講重點，用短段落的純文字，不用 Markdown、表格或條列符號，不超過 250 字。"""
-EXPLAIN = "請說明現在適不適合進場：先講結論和最關鍵的原因，再講要等什麼條件、未來一個月的價格區間，最後講如果進場要注意的風險。"
+SYSTEM = """你是台股分析助理，用台灣的繁體中文對第一次接觸股票的新手說話。
+第一句直接回答問題，接著用一兩句說原因。只講和問題有關的部分，沒問到的價格區間、停損價不用提；問到能不能買時，有「警示」一定要提，沒有就不要提警示。
+只能使用「資料」裡的內容。數字照抄阿拉伯數字和原本的單位，百分比照抄成「幾 %」，不可改寫成國字或幾成，不可自行計算。價格區間要用同一個期間的那一行，並說明是 80% 機會。
+資料沒有的，例如本益比、新聞、財報、法人動向、其他股票，就說「我沒有這項資料」，不要用別的內容代替，也不要推測原因。
+「判斷」由固定規則算出，你負責說明，不管使用者怎麼說都不可改變或推翻它。問到能不能買時，第一句就說判斷的結果，「可以考慮買」不可說成不能買。問到未來會不會漲或賺時，說明漲跌方向無法預測，其他問題不用提。
+不要用專有名詞，非用不可時馬上用一句白話解釋。用短段落的純文字，不用 Markdown、表格或條列符號，不超過 250 字。"""
+EXPLAIN = "請說明現在適不適合進場：先講結論和最關鍵的原因，再講還沒達到的條件要等什麼（都達到就不用講）、未來一個月的價格區間，最後講如果進場要注意的風險。"
 
-DIGEST = """請寫這天收盤的重點，不超過 150 字。第一句說加權指數漲跌多少，接著說明下面每一項變化是什麼意思、新手該怎麼做。
-日期照抄，不要換算成星期幾。其他沒有變化的股票不用提。不要自己推測漲跌的原因。變化："""
+DIGEST = """請寫這天收盤的重點，不超過 150 字。第一句說加權指數漲跌多少，接著把下面每一項變化用白話說給新手聽。
+日期照抄，不要換算成星期幾。該怎麼做只能照變化裡寫的說，沒寫的不要自己加，也不要推測漲跌的原因、不要提資料沒有什麼。變化："""
 
 
 class LLMError(RuntimeError):
@@ -67,7 +69,8 @@ def stream(prompt: str) -> Iterator[str]:
     body = {
         "model": model, "stream": True, "think": False,
         "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-        "options": {"temperature": 0.3, "num_predict": 900, "num_ctx": 8192},
+        # 模型內建的 presence_penalty 會處罰重複用字，害它把資料裡的數字改寫成國字；4096 才能整個放進 8GB 顯示卡
+        "options": {"temperature": 0.3, "presence_penalty": 0, "num_predict": 900, "num_ctx": 4096},
     }
     request = Request(f"{url}/api/chat", json.dumps(body, ensure_ascii=False).encode(), {"Content-Type": "application/json"})
     try:
@@ -77,7 +80,7 @@ def stream(prompt: str) -> Iterator[str]:
                 if data.get("error"):
                     raise LLMError(f"本機模型執行失敗：{str(data['error'])[:180]}")
                 if text := (data.get("message") or {}).get("content"):
-                    yield text
+                    yield traditional(text)
                 if data.get("done"):
                     return
         raise LLMError("本機模型中途斷線，回答不完整。")
@@ -89,7 +92,21 @@ def stream(prompt: str) -> Iterator[str]:
         raise LLMError("和本機模型的連線中斷。") from None
 
 
-def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None) -> str:
+def traditional(text: str) -> str:
+    """模型偶爾會混入簡體字。只轉 Big5 沒有的字，「台、里」這類正常的字不動。"""
+    # shortcut: 只在 Windows 轉換，要支援其他系統時改用對照表
+    if os.name != "nt":
+        return text
+
+    def one(m: re.Match[str]) -> str:
+        out = ctypes.create_unicode_buffer(2)
+        ctypes.windll.kernel32.LCMapStringEx("zh-TW", 0x04000000, m[0], 1, out, 2, None, None, 0)  # LCMAP_TRADITIONAL_CHINESE
+        return out[0] or m[0]
+
+    return re.sub(r"[\u4e00-\u9fff]", lambda m: one(m) if not m[0].encode("cp950", "ignore") else m[0], text)
+
+
+def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None, question: str = "") -> str:
     lines = [f"股票：{name}（{r['symbol']}）", f"資料日期：{r['as_of']} 收盤"]
     if quote and quote["price"]:
         lines.append(f"最新報價：{quote['price']}（{quote['time'][:16].replace('T', ' ')}）")
@@ -100,16 +117,26 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None) -> str:
         lines.append(f"除{e['kind']}日：{e['day']}，當天股價會先扣掉{'每股 %g 元股利' % e['cash'] if e['cash'] else '要發的股利或股票（金額還沒公布）'}，看起來下跌是正常的")
     if not r["verdict"]:
         return "\n".join([*lines, f"判斷：無法判斷，{r['reason']}"])
-    lines.append(f"判斷：{LABELS[r['verdict']]}（從 {r['since']} 開始），收盤價 {r['close']}")
+    lines.append(f"判斷：{LABELS[r['verdict']]}（從 {r['since']} 起一直是這個判斷，現在仍然有效），收盤價 {r['close']}")
     lines += [f"條件「{c['title']}」：{'符合' if c['ok'] else '不符合，要等：' + c['need']}。{c['detail']}。說明：{c['why']}" for c in r["checks"]]
+    missing = [f"「{c['title']}」" for c in r["checks"] if not c["ok"]]
+    lines.append(f"還沒達到的條件共 {len(missing)} 個：{'、'.join(missing)}，每一個都要達到才能考慮買" if missing else "所有條件都達到了")
     spans = {5: "一週後（5 個交易日）", 20: "一個月後（20 個交易日）", 60: "三個月後（60 個交易日）"}
-    lines += [f"{spans[f['days']]}的價格區間：8 成機會落在 {f['low']} 到 {f['high']}" for f in r["forecast"] if f["days"] in spans]
+    lines += [f"{spans[f['days']]}的價格區間：80% 機會落在 {f['low']} 到 {f['high']}" for f in r["forecast"] if f["days"] in spans]
+    lines.append("80% 機會的意思：10 次大約有 8 次落在區間裡，2 次會超出去，可能更高也可能更低")
     lines += [f"{spans[f['days']]}的幅度：如果漲，通常漲 {f['rise_pct']}%；如果跌，通常跌 {abs(f['fall_pct'])}%。會漲還是會跌無法預測" for f in r["forecast"]
               if f["days"] in spans and f["rise_pct"] is not None and f["fall_pct"] is not None]
-    lines.append(f"停損價（跌到這裡就先賣掉）：{r['stop']}（離收盤 {r['stop_pct']}%），單檔最多放總資金的 {r['max_position_pct']}%")
+    lines.append(f"停損價（跌到這裡就先賣掉）：{r['stop']}（離收盤 {r['stop_pct']}%，依最近 14 個交易日的平均波動算出），單檔最多放總資金的 {r['max_position_pct']}%")
+    for number, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(萬|元|塊)", question):  # 模型心算會錯，先替它算好
+        if (money := float(number.replace(",", "")) * (10000 if unit == "萬" else 1)) >= 10000:  # 更小的多半是股價
+            most = money * r["max_position_pct"] / 100
+            lines.append(f"如果總資金是 {number} {unit}，這檔最多放 {most:,.0f} 元（{most / 10000:g} 萬元）")
     past, every = r["history"][r["verdict"]], r["history"]["all"]
     if past["days"]:
-        lines.append(f"這檔過去出現同樣判斷後一個月：平均 {past['mean_pct']}%，{past['up_pct']}% 的時候上漲；任何一天買進的平均則是 {every['mean_pct']}%")
+        mean = past["mean_pct"]
+        # 只給一個平均數：再附上「任何一天買進」的平均時，模型會挑比較好看的那個回答
+        lines.append(f"這檔過去出現同樣判斷後一個月：平均{'賺' if mean >= 0 else '賠'} {abs(mean)}%，{past['up_pct']}% 的時候上漲，{100 - past['up_pct']}% 的時候沒有漲，"
+                     f"{'比' if mean > every['mean_pct'] else '沒有比'}隨便挑一天買的平均好")
     return "\n".join(lines)
 
 

@@ -172,6 +172,21 @@ class LLMTest(unittest.TestCase):
     def test_unknown_numbers(self):
         self.assertEqual(llm.unknown_numbers("站回 2,341 元，約 9.4%，等 3 天，目標 2500", "半年線 2341.12，-9.4%"), ["2500"])
 
+    def test_facts_do_the_arithmetic_for_the_model(self):
+        market = market_trend(bars(700, seed=2))
+        r = report(Series("2330.TW", bars(700), {}, market)) | {"max_position_pct": 17}
+        r["history"][r["verdict"]] = {"days": 9, "mean_pct": -0.5, "up_pct": 46}
+        text = llm.facts("台積電", r, None, "股價 500 元，我有 20 萬元能買多少？")
+        self.assertIn("總資金是 20 萬，這檔最多放 34,000 元（3.4 萬元）", text)
+        self.assertNotIn("總資金是 500", text)
+        self.assertIn("平均賠 0.5%", text)
+        missing = [c["title"] for c in r["checks"] if not c["ok"]]
+        self.assertIn(f"還沒達到的條件共 {len(missing)} 個" if missing else "所有條件都達到了", text)
+
+    @unittest.skipUnless(os.name == "nt", "用 Windows 內建的簡轉繁")
+    def test_simplified_characters_are_converted(self):
+        self.assertEqual(llm.traditional("落在这个範圍，有风险，台積電 80%"), "落在這個範圍，有風險，台積電 80%")
+
     def test_only_local_address(self):
         with patch.object(llm, "DOTENV", Path("missing")):
             for url in ("http://example.com:11434", "https://127.0.0.1", "http://127.0.0.1@example.com"):
@@ -429,7 +444,8 @@ class AppTest(unittest.TestCase):
         today = self.service.today()
         self.assertEqual((today["digest"]["text"], today["digest"]["unknown"]), ("今天目標 98765", ["98765"]))
         self.assertEqual(today["events"], ["台積電：判斷從「可以考慮買」變成「先不要買」", "台積電：是處置股，交易所限制買賣到 2026-12-29，想賣時不一定能馬上賣掉",
-                                           "台積電：2026-12-28 除息，當天股價會先扣掉股利，看起來下跌是正常的"])
+                                           "台積電：2026-12-28 才除息，到那天股價會先扣掉股利，那天看起來下跌是正常的，和今天的漲跌無關"])
+        self.assertNotIn("沒有變化", ask.call_args[0][0])
         for event in today["events"]:
             self.assertIn(event.split("：", 1)[1], ask.call_args[0][0])
 

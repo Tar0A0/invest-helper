@@ -269,7 +269,7 @@ class Service:
             c.execute("INSERT INTO scans VALUES (?, ?)", (day.isoformat(), len(checked)))
 
     def _summary(self) -> tuple[list[str], list[str]]:
-        """（每檔一行的事實, 需要留意的變化）。都由程式算出，AI 只負責改寫成文字。"""
+        """（大盤與有變化的股票各一行事實, 需要留意的變化）。都由程式算出，AI 只負責改寫成文字。"""
         facts, events, warnings = [], [], self.warnings()
         holdings, today = self.holdings(), now().date()
         for item in [{"symbol": INDEX, "name": "加權指數"}, *self.watchlist()]:
@@ -283,12 +283,14 @@ class Service:
             if held and r["close"] <= held["stop"]:
                 notes.append(f"收盤 {r['close']:g}，已跌到你的停損價 {held['stop']:g}，照原本的計畫該考慮賣出")
             if w := warnings.get(symbol):
-                notes.append("被列為注意股，最近交易異常，風險比較高" if w["kind"] == "notice" else f"是處置股，交易所限制買賣到 {w['end']}，想賣時不一定能馬上賣掉")
+                notes.append("被列為注意股，最近交易異常，風險比較高，還沒買的先不要急著買" if w["kind"] == "notice" else f"是處置股，交易所限制買賣到 {w['end']}，想賣時不一定能馬上賣掉")
             for e in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day > ? AND day <= ?", (symbol, today.isoformat(), (today + timedelta(days=7)).isoformat())):
-                notes.append(f"{e['day']} 除{e['kind']}，當天股價會先扣掉股利，看起來下跌是正常的")
+                notes.append(f"{e['day']} 才除{e['kind']}，到那天股價會先扣掉股利，那天看起來下跌是正常的，和今天的漲跌無關")
             events += [f"{name}：{n}" for n in notes]
+            if not notes and symbol != INDEX:  # 沒有變化的股票不給 AI，它會湊出「今天適合買」這種建議
+                continue
             move = (series.close[-1] / series.close[-2] - 1) * 100
-            facts.append(f"{name}：收盤 {r['close']:g}，今天{'漲' if move >= 0 else '跌'} {abs(move):.1f}%，判斷「{llm.LABELS[r['verdict']]}」。{'；'.join(notes) or '沒有變化'}")
+            facts.append(f"{name}：收盤 {r['close']:g}，今天{'漲' if move >= 0 else '跌'} {abs(move):.1f}%，{'；'.join(notes)}")
         return facts, events
 
     def _write_digest(self) -> None:

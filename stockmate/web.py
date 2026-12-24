@@ -134,7 +134,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
             except (OSError, ValueError) as exc:
                 return self._json(400, {"error": str(exc) if isinstance(exc, ValueError) else "抓不到這檔股票的資料，請稍後再試。"})
             quote = service.quotes.get(stock["symbol"])
-            source = llm.facts(stock["name"], stock, asdict(quote) if quote else None)
+            source = llm.facts(stock["name"], stock, asdict(quote) if quote else None, question)
 
             def send(data: dict[str, Any]) -> None:
                 self.wfile.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
