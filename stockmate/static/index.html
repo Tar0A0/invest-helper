@@ -57,7 +57,13 @@
       </section>
       <div class="cols">
         <section aria-labelledby="checks-h"><h2 id="checks-h">買進前要看的條件</h2><p class="muted">點一下條件，看它是什麼意思。</p><ul id="checks" class="checks"></ul></section>
-        <section aria-labelledby="plan-h"><h2 id="plan-h">如果要買</h2><dl id="plan"></dl></section>
+        <section aria-labelledby="plan-h"><h2 id="plan-h">如果要買</h2><dl id="plan"></dl>
+          <form id="buy">
+            <label for="buy-price">已經買了？記下買進價，跌到停損價時通知你</label>
+            <input id="buy-price" type="number" inputmode="decimal" min="0.01" step="any" required placeholder="每股買進價">
+            <button type="submit">開始提醒</button>
+          </form>
+          <div id="held" hidden><p></p><button id="sold" type="button" class="quiet">已賣出，停止提醒</button></div></section>
       </div>
       <section aria-labelledby="ai-h" class="ai">
         <h2 id="ai-h">問本機 AI</h2>

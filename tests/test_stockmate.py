@@ -169,7 +169,7 @@ class AppTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.now = at("2026-12-24T15:00")
-        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}),
+        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"),
                   patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s: (bars(300), {}))):
             p.start()
             self.addCleanup(p.stop)
@@ -278,6 +278,29 @@ class AppTest(unittest.TestCase):
         self.assertFalse((self.dir / "StockMate.cmd").exists())
         with self.assertRaises(OSError):
             Server(("127.0.0.1", self.serve()), make_handler(self.service))
+
+    def quote(self, symbol, price, day="2026-12-24"):
+        return sources.Quote(symbol, symbol, day, f"{day}T10:00:00+08:00", price, 100, 100, 100, 100, 1)
+
+    def test_stop_alert_fires_once_a_day_at_the_fixed_stop(self):
+        self.service.buy("2412.TW", 100)
+        stop = self.service.holdings()["2412.TW"]["stop"]
+        self.assertTrue(80 <= stop < 100)
+        self.assertIn("2412.TW", [w["symbol"] for w in self.service.watchlist()])
+        with patch("stockmate.service.notify") as sent:
+            for price, day, today, total in ((stop + 0.1, "24", "24", 0), (None, "24", "24", 0), (stop - 5, "23", "24", 0), (stop, "24", "24", 1), (stop - 5, "24", "24", 1), (stop, "28", "28", 2)):
+                self.now = at(f"2026-12-{today}T10:00")
+                self.service.quotes = {"2412.TW": self.quote("2412.TW", price, f"2026-12-{day}")}
+                self.service._check_stops()
+                self.assertEqual(sent.call_count, total, (price, day))
+            self.service.sold("2412.TW")
+            self.now = at("2026-12-29T10:00")
+            self.service.quotes = {"2412.TW": self.quote("2412.TW", 1, "2026-12-29")}
+            self.service._check_stops()
+            self.assertEqual(sent.call_count, 2)
+        for bad in (0, -1, None, "100", float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                self.service.buy("2412.TW", bad)
 
     def test_http(self):
         port = self.serve()

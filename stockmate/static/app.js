@@ -69,8 +69,9 @@ function renderList() {
     }
     const [, px, vd, ch] = row.children, q = state.live.quotes[item.symbol], c = change(q);
     setText(px, q ? price(q.price ?? q.prev_close) : "");
-    setText(vd, item.verdict ? VERDICT[item.verdict] : item.as_of ? "資料不足" : "分析中");
-    vd.className = `vd ${item.verdict || ""}`;
+    const held = state.live.holdings[item.symbol], broken = held && q?.price && q.price <= held.stop;
+    setText(vd, broken ? "跌到停損價" : item.verdict ? VERDICT[item.verdict] : item.as_of ? "資料不足" : "分析中");
+    vd.className = `vd ${broken ? "broken" : item.verdict || ""}`;
     setText(ch, c == null ? "" : pct(c));
     ch.className = `ch ${tone(c)}`;
     markCurrent(row, item.symbol === state.symbol);
@@ -84,7 +85,9 @@ function renderPrice() {
   box.replaceChildren(el("span", { class: tone(c) }, `${price(shown)} `, el("small", {}, c == null ? "" : pct(c))),
     el("span", { class: "muted" }, q.price ? `  ${q.time.slice(5, 16).replace("T", " ")}` : "  今天還沒成交"));
   let text = "";
-  if (r.verdict && q.price && q.day > r.as_of) {
+  const held = state.live.holdings[state.symbol];
+  if (held && q.price && q.price <= held.stop) text = `現在 ${price(q.price)}，已經跌到你的停損價 ${price(held.stop)}。照原本的計畫，這時該考慮賣出。`;
+  else if (!held && r.verdict && q.price && q.day > r.as_of) {
     if (q.price <= r.stop) text = `現在 ${price(q.price)}，已跌破停損價 ${price(r.stop)}。`;
     else if (r.verdict !== "avoid" && q.price < r.bars.at(-1)[6] && r.close >= r.bars.at(-1)[6]) text = `現在 ${price(q.price)}，今天跌破了一個月平均價。收盤後判斷可能改變。`;
   }
@@ -95,7 +98,7 @@ async function poll() {
   try {
     if (!document.hidden) {
       state.live = await api("/api/live");
-      const idle = $("stop").hidden && !$("q").value && !$("question").value;
+      const idle = $("stop").hidden && !$("q").value && !$("question").value && !$("buy-price").value;
       if (state.version && state.version !== state.live.version && idle) return location.reload(); // 程式改版，換上新畫面
       state.version ??= state.live.version;
       const { session, errors, sector_job: job } = state.live;
@@ -133,6 +136,9 @@ function renderWatch() {
   const mine = state.live?.watchlist.some((w) => w.symbol === state.symbol);
   $("watch").hidden = state.symbol === INDEX || !state.live;
   if (!$("watch").disabled) setText($("watch"), mine ? "移出自選" : "加入自選");
+  const held = state.live?.holdings[state.symbol];
+  $("buy").hidden = !!held || state.symbol === INDEX; $("held").hidden = !held;
+  if (held) setText($("held").firstElementChild, `你在 ${held.day} 記下買進價 ${price(held.price)}，停損價固定在 ${price(held.stop)}。跌到時會跳出 Windows 通知，股伴要開著才有用。`);
 }
 $("watch").addEventListener("click", () => run($("watch"), "處理中", async () => {
   const mine = state.live.watchlist.some((w) => w.symbol === state.symbol);
@@ -141,9 +147,20 @@ $("watch").addEventListener("click", () => run($("watch"), "處理中", async ()
   renderList();
 }).then(renderWatch));
 
+async function hold(path, body) {
+  await api(path, { body: { symbol: state.symbol, ...body }, timeout: 45000 });
+  state.live = await api("/api/live");
+  renderList(); renderWatch(); renderPrice();
+}
+$("buy").addEventListener("submit", (e) => {
+  e.preventDefault();
+  run($("buy").querySelector("button"), "記錄中", async () => { await hold("/api/buy", { price: $("buy-price").valueAsNumber }); $("buy-price").value = ""; });
+});
+$("sold").addEventListener("click", () => run($("sold"), "處理中", () => hold("/api/sold")));
+
 async function loadStock(symbol, quiet = false) {
   if (!quiet) {
-    stopAsk(); asking = null; $("answer").hidden = true; setText($("ai-state"), ""); $("question").value = "";
+    stopAsk(); asking = null; $("answer").hidden = true; setText($("ai-state"), ""); $("question").value = ""; $("buy-price").value = "";
     state.report = null; $("report").hidden = true; $("loading").hidden = false;
     const known = state.live?.watchlist.find((w) => w.symbol === symbol);
     setText($("name"), known?.name || ""); setText($("code"), symbol === INDEX ? "" : symbol.split(".")[0]);

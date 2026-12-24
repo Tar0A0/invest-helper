@@ -42,6 +42,8 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
     posts = {
         "/api/watch": lambda b: service.watch(b.get("symbol")),
         "/api/unwatch": lambda b: service.unwatch(b.get("symbol")),
+        "/api/buy": lambda b: service.buy(b.get("symbol"), b.get("price")),
+        "/api/sold": lambda b: service.sold(b.get("symbol")),
         "/api/sectors/refresh": lambda b: service.refresh_sectors(),
     }
 

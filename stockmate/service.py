@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -19,7 +20,8 @@ from typing import Any
 
 from stockmate import sources
 from stockmate.analysis import Series, market_trend, report
-from stockmate.market import INDEX, TAIPEI, is_trading_day, last_settled_day, session
+from stockmate.market import INDEX, TAIPEI, is_trading_day, last_settled_day, round_down_to_tick, session
+from stockmate.notify import notify
 from stockmate.store import Store
 
 log = logging.getLogger("stockmate")
@@ -105,13 +107,27 @@ class Service:
                 self.holidays = {**self.holidays, **days}
 
     def _symbols(self) -> list[str]:
-        return list(dict.fromkeys([INDEX, *(w["symbol"] for w in self.watchlist()), self.viewed]))
+        return list(dict.fromkeys([INDEX, *(w["symbol"] for w in self.watchlist()), *self.holdings(), self.viewed]))
 
     def _update_quotes(self) -> None:
         wanted = self._symbols()
         opened = self.session()["state"] == "open"
         if opened or any(s not in self.quotes for s in wanted) or self._due("quotes", 300):
             self.quotes = {**self.quotes, **sources.fetch_quotes(wanted)}
+            self._check_stops()
+
+    def _check_stops(self) -> None:
+        for symbol, held in self.holdings().items():
+            q = self.quotes.get(symbol)
+            if q and q.price and q.day == now().date().isoformat() and q.price <= held["stop"]:
+                self._alert_once(f"stop {symbol} {q.day}", f"{q.name} 跌到停損價",
+                                 f"現在 {q.price:g}，停損價 {held['stop']:g}（買進價 {held['price']:g}）。照原本的計畫，這時該考慮賣出。")
+
+    def _alert_once(self, key: str, title: str, text: str) -> None:
+        with self.store.db() as c:
+            is_new = c.execute("INSERT OR IGNORE INTO alerts VALUES (?)", (key,)).rowcount
+        if is_new:
+            notify(title, text)
 
     def _update_history(self) -> None:
         self.analysis(INDEX)
@@ -239,12 +255,34 @@ class Service:
     def watchlist(self) -> list[dict[str, Any]]:
         return self.store.rows("SELECT symbol, name FROM watchlist ORDER BY id")
 
+    def holdings(self) -> dict[str, dict[str, Any]]:
+        return {r["symbol"]: r for r in self.store.rows("SELECT * FROM holdings")}
+
+    def buy(self, symbol: str, price: Any) -> None:
+        """記下買進價並固定停損價，只用來提醒。"""
+        # shortcut: 股票分割後買進價與停損價不會跟著換算，分割後要重新記一次
+        if check_symbol(symbol) == INDEX:
+            raise ValueError("加權指數不能買進")
+        if not isinstance(price, (int, float)) or not math.isfinite(price) or not 0 < price < 1_000_000:
+            raise ValueError("買進價請輸入大於 0 的數字")
+        result = self.analysis(symbol)[1]
+        if not result["verdict"]:
+            raise ValueError("這檔的歷史太短，算不出停損價")
+        stop = round_down_to_tick(symbol, price * result["stop"] / result["close"])
+        with self.store.db() as c:
+            c.execute("INSERT OR REPLACE INTO holdings VALUES (?, ?, ?, ?)", (symbol, now().date().isoformat(), price, stop))
+        self.watch(symbol)
+
+    def sold(self, symbol: str) -> None:
+        with self.store.db() as c:
+            c.execute("DELETE FROM holdings WHERE symbol = ?", (check_symbol(symbol),))
+
     def live(self) -> dict[str, Any]:
         rows = []
         for item in [{"symbol": INDEX, "name": "加權指數"}, *self.watchlist()]:
             cached = self._cache.get(item["symbol"])
             rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"]})
-        return {"session": self.session(), "watchlist": rows, "quotes": {s: asdict(q) for s, q in self.quotes.items()},
+        return {"session": self.session(), "watchlist": rows, "holdings": self.holdings(), "quotes": {s: asdict(q) for s, q in self.quotes.items()},
                 "sector_job": self.sector_job, "errors": list(self.errors.values()), "version": self.version()}
 
     def name_of(self, symbol: str) -> str:

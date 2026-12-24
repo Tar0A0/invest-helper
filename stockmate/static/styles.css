@@ -85,6 +85,8 @@ summary { cursor: pointer; } .checks summary { display: grid; grid-template-colu
 .checks b { font-weight: 700; } .checks .ok { color: var(--petrol); } .checks .no { color: var(--saffron-ink); font-weight: 700; }
 .checks small { display: block; font-size: 14px; color: var(--mute); }
 dl div { padding: 10px 0; border-bottom: 1px solid var(--line); } dt { font-size: 14px; color: var(--mute); } dd { font-size: 20px; } dd small { display: block; font: 14px/1.6 "Microsoft JhengHei UI", sans-serif; color: var(--mute); }
+#buy, #held { margin-top: 16px; } #buy label { display: block; margin-bottom: 6px; } #buy input { width: 9em; } #held p { margin-bottom: 8px; }
+#list .vd.broken { color: #fff; font-weight: 700; } #list a[aria-current] .vd.broken { color: var(--ink); }
 .ai { background: var(--mist); padding: 20px 24px 24px; }
 .ai .seg button { background: #fff; } .ai .seg button:hover { background: var(--line); }
 #ask { display: flex; gap: 8px; margin: 10px 0 6px; } #ask input { flex: 1; }
