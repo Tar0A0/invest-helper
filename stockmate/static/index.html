@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>股伴</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<aside class="rail">
+  <div class="brand"><strong>股伴</strong><span id="session" role="status">連線中</span></div>
+  <form id="search" role="search">
+    <label for="q" class="sr">股票代號或名稱</label>
+    <input id="q" autocomplete="off" placeholder="代號或名稱，如 2330">
+    <button type="submit">查詢</button>
+    <div id="results"></div>
+  </form>
+  <nav id="list" aria-label="自選股"></nav>
+</aside>
+<div class="main">
+  <nav class="tabs" aria-label="功能">
+    <a href="#stock" data-tab="stock">進場分析</a>
+    <a href="#sectors" data-tab="sectors">類股</a>
+    <a href="#proof" data-tab="proof">判斷準不準</a>
+  </nav>
+  <p id="notice" class="notice" role="alert" hidden></p>
+
+  <main id="stock" hidden>
+    <header class="stock-head">
+      <h1><span id="name"></span> <small id="code"></small></h1>
+      <p id="price" class="price"></p>
+      <button id="watch" type="button" class="quiet"></button>
+    </header>
+    <p id="loading" class="muted" role="status" hidden>正在抓取歷史股價並分析</p>
+    <div id="report" hidden>
+      <section id="verdict" class="verdict" aria-live="polite"><h2></h2><p></p></section>
+      <p id="alert" class="notice" role="status" hidden></p>
+      <section aria-labelledby="chart-h">
+        <div class="bar">
+          <h2 id="chart-h">走勢與未來區間</h2>
+          <div class="seg" id="range" role="group" aria-label="顯示期間">
+            <button type="button" data-n="60">3 個月</button><button type="button" data-n="120" aria-pressed="true">6 個月</button><button type="button" data-n="250">1 年</button>
+          </div>
+        </div>
+        <p id="readout" class="readout"></p>
+        <div id="chart"></div>
+        <details class="help"><summary>這張圖怎麼看</summary>
+          <ul>
+            <li>每一根代表一個交易日。<b class="up">紅色</b>是當天收盤比開盤高，<b class="down">綠色</b>是比開盤低，上下細線是當天到過的最高和最低價。</li>
+            <li>藍線是最近一個月的平均價，紫線是最近三個月的平均價。股價在線上面，表示比大家最近買的平均價高。</li>
+            <li>虛線右邊的黃色是未來可能的價格範圍：淺色有 8 成機會，深色有 5 成機會。它越往後越寬，因為越久越難估。</li>
+            <li>黃色裡的橫虛線是停損價，底下的長條是每天的買賣數量。</li>
+          </ul></details>
+        <div id="outlook" class="outlook"></div>
+        <p id="outlook-note" class="muted"></p>
+      </section>
+      <div class="cols">
+        <section aria-labelledby="checks-h"><h2 id="checks-h">買進前要看的條件</h2><p class="muted">點一下條件，看它是什麼意思。</p><ul id="checks" class="checks"></ul></section>
+        <section aria-labelledby="plan-h"><h2 id="plan-h">如果要買</h2><dl id="plan"></dl></section>
+      </div>
+      <section aria-labelledby="ai-h" class="ai">
+        <h2 id="ai-h">問本機 AI</h2>
+        <form id="ask">
+          <label for="question" class="sr">想問的問題</label>
+          <input id="question" maxlength="500" placeholder="想問什麼？留空就說明目前的判斷">
+          <button type="submit">送出</button>
+          <button type="button" id="stop" class="quiet" hidden>停止</button>
+        </form>
+        <div class="seg" id="quick" role="group" aria-label="常見問題">
+          <button type="button">我是新手，現在的狀況是什麼意思？</button><button type="button">為什麼現在適合或不適合買？</button><button type="button">如果買了，跌到哪裡該賣？</button>
+        </div>
+        <p id="ai-state" class="muted" role="status"></p>
+        <div id="answer" class="answer" hidden></div>
+      </section>
+    </div>
+  </main>
+
+  <main id="sectors" hidden>
+    <div class="bar"><h1>類股強弱</h1><button id="refresh" type="button">更新類股</button></div>
+    <p id="sector-state" class="muted" role="status"></p>
+    <div class="seg" id="groups" role="group" aria-label="類股分類"></div>
+    <div class="sector-cols">
+      <div class="scroll"><table id="sector-table"><thead><tr><th>類股</th><th class="n">平均漲跌</th><th class="n">上漲</th><th class="n">下跌</th></tr></thead><tbody></tbody></table></div>
+      <div class="scroll" id="members" tabindex="-1"><p class="muted">選一個類股，看裡面有哪些股票。</p></div>
+    </div>
+  </main>
+
+  <main id="proof" hidden>
+    <h1>判斷準不準</h1>
+    <p id="proof-lead" class="lead"></p>
+    <section><h2>整體檢驗</h2><div class="scroll" id="study"></div><p id="study-note" class="muted"></p></section>
+    <section><h2 id="bt-h"></h2><p id="bt-text"></p><div id="curve"></div></section>
+  </main>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

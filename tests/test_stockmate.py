@@ -1,0 +1,251 @@
+import json
+import math
+import random
+import sqlite3
+import tempfile
+import threading
+import unittest
+from datetime import date, datetime, timedelta
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+from stockmate import llm, sources
+from stockmate.analysis import AVOID, ENTER, MIN_BARS, Series, market_trend, report
+from stockmate.market import INDEX, TAIPEI, last_settled_day, round_down_to_tick, sell_tax_rate, session
+from stockmate.service import Service
+from stockmate.store import Store
+from stockmate.web import Server, make_handler
+
+
+def bars(n, drift=0.001, seed=1, end=date(2026, 12, 24), volume=5_000_000):
+    rng, price, out, day = random.Random(seed), 100.0, [], end
+    days = []
+    while len(days) < n:
+        if day.weekday() < 5:
+            days.append(day.isoformat())
+        day -= timedelta(days=1)
+    for d in reversed(days):
+        old, price = price, price * math.exp(drift + rng.gauss(0, 0.012))
+        out.append((d, old, max(old, price) * 1.004, min(old, price) * 0.996, price, volume))
+    return out
+
+
+def at(text):
+    return datetime.fromisoformat(text).replace(tzinfo=TAIPEI)
+
+
+class MarketTest(unittest.TestCase):
+    def test_session(self):
+        holidays = {"2026-12-25": "行憲紀念日"}
+        for when, index_day, state in [
+            ("2026-12-24T08:59", None, "closed"), ("2026-12-24T09:00", None, "open"), ("2026-12-24T13:29", "2026-12-24", "open"),
+            ("2026-12-24T13:30", "2026-12-24", "closed"), ("2026-12-25T10:00", None, "closed"), ("2026-12-26T10:00", None, "closed"),
+            ("2026-12-24T09:30", "2026-12-23", "closed"),  # 颱風假：大盤沒有今天的報價
+        ]:
+            self.assertEqual(session(at(when), holidays, index_day)["state"], state, when)
+
+    def test_last_settled_day(self):
+        holidays = {"2026-12-25": "行憲紀念日"}
+        self.assertEqual(last_settled_day(at("2026-12-24T14:04"), holidays), date(2026, 12, 23))
+        self.assertEqual(last_settled_day(at("2026-12-24T14:05"), holidays), date(2026, 12, 24))
+        self.assertEqual(last_settled_day(at("2026-12-28T10:00"), holidays), date(2026, 12, 24))
+
+    def test_tick_and_tax(self):
+        self.assertEqual([round_down_to_tick("2330.TW", p) for p in (9.999, 49.99, 99.99, 499.9, 999.9, 1003)], [9.99, 49.95, 99.9, 499.5, 999, 1000])
+        self.assertEqual(round_down_to_tick("0050.TW", 89.27), 89.25)
+        self.assertEqual([sell_tax_rate(s) for s in ("2330.TW", "0050.TW", "00679B.TWO", INDEX)], [0.003, 0.001, 0, 0])
+
+
+class SourcesTest(unittest.TestCase):
+    def test_quote_between_trades_uses_last_trade(self):
+        item = {"c": "2330", "n": "台積電", "ex": "tse", "d": "20261224", "tlong": "1798093800000", "z": "-", "trade": {"z": "2120.0"}, "y": "2065", "o": "2100", "h": "2140", "l": "2095", "v": "13512"}
+        q = sources.parse_quote(item)
+        self.assertEqual((q.symbol, q.day, q.price, q.volume), ("2330.TW", "2026-12-24", 2120, 13_512_000))
+        self.assertIsNone(sources.parse_quote(item | {"trade": None}).price)
+        self.assertIsNone(sources.parse_quote({"c": "2330", "ex": "tse", "d": ""}))
+
+    def test_holidays_skip_trading_days(self):
+        rows = [["2026-01-01", "開國紀念日", ""], ["2026-01-02", "國曆新年開始交易日", ""], ["2026-02-11", "農曆春節前最後交易日", ""]]
+        self.assertEqual(sources.parse_holidays({"data": rows}), {"2026-01-01": "開國紀念日"})
+
+    def test_history_merges_latest_price_and_skips_empty_days(self):
+        t = [int(at(f"2026-12-{d}T09:00").timestamp()) for d in (22, 23)]
+        payload = {"chart": {"result": [{"timestamp": t, "indicators": {"quote": [{"open": [10, None], "high": [11, None], "low": [9, None], "close": [10.5, None], "volume": [100, None]}]},
+                   "meta": {"regularMarketTime": int(at("2026-12-24T13:30").timestamp()), "regularMarketPrice": 12, "regularMarketDayHigh": 12.5, "regularMarketDayLow": 11, "regularMarketVolume": 7},
+                   "events": {"dividends": {"x": {"date": t[0], "amount": 0.5}}}}]}}
+        got, dividends = sources.parse_history(payload)
+        self.assertEqual(got, [("2026-12-22", 10, 11, 9, 10.5, 100), ("2026-12-24", 12, 12.5, 11, 12, 7)])
+        self.assertEqual(dividends, {"2026-12-22": 0.5})
+        with self.assertRaises(ValueError):
+            sources.parse_history({"chart": {"error": {"description": "Not Found"}}})
+
+    def test_official_month(self):
+        twse = {"data": [["115/12/24", "14,447,000", "1", "2,100.00", "2,140.00", "2,095.00", "2,120.00", "+55", "9"], ["115/12/23", "0", "0", "--", "--", "--", "--", "0", "0"]]}
+        self.assertEqual(sources.parse_official_month("2330.TW", twse), [("2026-12-24", 2100, 2140, 2095, 2120, 14_447_000)])
+        self.assertEqual(sources.parse_official_month(INDEX, {"data": [["115/12/24", "1", "4", "1", "3"]]}), [("2026-12-24", 1, 4, 1, 3, 0)])
+
+    def test_sectors(self):
+        html = '<a href="/class-quote?sectorId=1&amp;exchange=TAI">水泥</a><a href="/class-quote?sectorId=2&amp;exchange=TAI">認購</a><a href="/class-quote?category=AI&amp;categoryLabel=概念股"><b>AI</b></a>'
+        self.assertEqual([(s["grp"], s["name"]) for s in sources.parse_sectors(html)], [("上市", "水泥"), ("概念股", "AI")])
+        page = json.dumps({"list": [{"symbol": "1101.TW", "symbolName": "台泥", "price": {"raw": "24.25"}, "changePercent": "-3.41%", "turnoverM": "215.5"}], "pagination": {"nextOffset": None}})
+        with patch.object(sources, "fetch", return_value=page):
+            self.assertEqual(sources.fetch_sector_stocks(";sectorId=1"), [("1101.TW", "台泥", 24.25, -3.41, 215.5)])
+
+
+class AnalysisTest(unittest.TestCase):
+    def setUp(self):
+        self.bars = bars(700)
+        self.market = market_trend(bars(700, seed=2))
+
+    def test_past_verdicts_never_change_when_new_days_arrive(self):
+        full = Series("2330.TW", self.bars, {}, self.market)
+        for n in (MIN_BARS, 300, 555):
+            self.assertEqual(Series("2330.TW", self.bars[:n], {}, self.market).verdicts, full.verdicts[:n])
+        self.assertIn(ENTER, full.verdicts)
+
+    def test_downtrend_and_thin_trading_are_avoided(self):
+        self.assertEqual(Series("2330.TW", bars(400, drift=-0.004), {}, self.market).verdicts[-1], AVOID)
+        self.assertEqual(set(Series("2330.TW", bars(400, volume=1000), {}, self.market).verdicts[MIN_BARS:]), {AVOID})
+
+    def test_report(self):
+        r = report(Series("2330.TW", self.bars, {}, self.market))
+        self.assertLess(r["stop"], r["close"])
+        self.assertTrue(all(c["why"] and c["need"] for c in r["checks"]))
+        self.assertLessEqual(r["max_position_pct"] * -r["stop_pct"], 110)  # 跌到停損約賠總資金 1%
+        for f in r["forecast"]:
+            self.assertTrue(f["low"] < f["q25"] < f["q75"] < f["high"])
+        self.assertIsNone(report(Series("2330.TW", self.bars[:MIN_BARS - 1], {}, self.market))["verdict"])
+        self.assertIsNone(report(Series("2330.TW", [], {}, {}))["as_of"])
+        json.dumps(r, allow_nan=False)
+
+    def test_flat_price_does_not_crash(self):
+        json.dumps(report(Series("2330.TW", [(b[0], 10, 10, 10, 10, 0) for b in self.bars], {}, self.market)), allow_nan=False)
+
+    def test_backtest_trades_the_day_after_the_signal(self):
+        s = Series(INDEX, self.bars[: MIN_BARS + 61], {}, {})
+        n = len(s.close)
+        s.verdicts = [None] * n
+        s.verdicts[150], s.verdicts[160] = ENTER, AVOID  # 151 收盤買、161 收盤賣
+        got = s.backtest()["rule"]["return_pct"]
+        self.assertAlmostEqual(got, ((s.close[161] / s.close[151]) * (1 - 0.0004) ** 2 - 1) * 100, delta=0.06)
+
+    def test_dividends_count_as_return(self):
+        with_dividend = Series("2330.TW", self.bars, {self.bars[-1][0]: 5}, self.market)
+        self.assertGreater(with_dividend.total[-1], Series("2330.TW", self.bars, {}, self.market).total[-1])
+
+
+class LLMTest(unittest.TestCase):
+    def test_unknown_numbers(self):
+        self.assertEqual(llm.unknown_numbers("站回 2,341 元，約 9.4%，等 3 天，目標 2500", "半年線 2341.12，-9.4%"), ["2500"])
+
+    def test_only_local_address(self):
+        with patch.object(llm, "DOTENV", Path("missing")):
+            for url in ("http://example.com:11434", "https://127.0.0.1", "http://127.0.0.1@example.com"):
+                with patch.dict("os.environ", {"LOCAL_LLM_URL": url}), self.assertRaises(llm.LLMError):
+                    llm.settings()
+
+
+class AppTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.now = at("2026-12-24T15:00")
+        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}),
+                  patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s: (bars(300), {}))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.service = Service(Store(self.dir / "market.db"))
+
+    def serve(self):
+        server = Server(("127.0.0.1", 0), make_handler(self.service))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def call(self, port, method, path, body=None, headers={}):
+        c = HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request(method, path, body, headers)
+        res = c.getresponse()
+        out = res.status, res.read().decode()
+        c.close()
+        return out
+
+    def test_old_watchlist_is_imported_without_touching_the_old_file(self):
+        old = self.dir / "stockmate.db"
+        c = sqlite3.connect(old)
+        c.execute("CREATE TABLE watchlist (symbol TEXT, name TEXT, added_at TEXT)")
+        c.execute("INSERT INTO watchlist VALUES ('4571.TW', '鈞興-KY', '2026')")
+        c.commit()
+        c.close()
+        before = old.read_bytes()
+        store = Store(self.dir / "new.db", legacy=old)
+        self.assertEqual([r["symbol"] for r in store.rows("SELECT symbol FROM watchlist")], ["4571.TW"])
+        self.assertEqual(old.read_bytes(), before)
+        store.rows("DELETE FROM watchlist")
+        self.assertEqual(Store(self.dir / "new.db", legacy=old).rows("SELECT * FROM watchlist"), [])  # 只帶入一次
+
+    def test_unfinished_day_is_not_analysed_until_settled(self):
+        self.now = at("2026-12-24T11:00")
+        self.assertEqual(self.service.stock("2330.TW")["as_of"], "2026-12-23")
+        self.now = at("2026-12-24T14:10")
+        self.assertEqual(self.service.stock("2330.TW")["as_of"], "2026-12-24")
+
+    def test_missing_day_is_filled_from_official_source(self):
+        gap = [b for b in bars(300) if b[0] != "2026-12-23"]
+        with patch.object(sources, "fetch_history", return_value=(gap, {})), patch.object(sources, "fetch_official_month", return_value=[b for b in bars(300) if b[0][:7] == "2026-12"]):
+            self.service.stock("2330.TW")
+        self.assertEqual(self.service.store.history("2330.TW")[0][-3:], bars(300)[-3:])
+
+    def test_source_failure_keeps_old_history(self):
+        self.now = at("2026-12-23T15:00")
+        self.service.stock("2330.TW")
+        self.now = at("2026-12-24T15:00")
+        self.service._tried.clear()
+        with patch.object(sources, "fetch_history", side_effect=OSError("down")) as fetch:
+            self.assertEqual(self.service.stock("2330.TW")["as_of"], "2026-12-23")
+            self.service.stock("2330.TW")
+            self.assertEqual(fetch.call_count, 2)  # 個股與大盤各一次，30 分鐘內不再重試
+            with self.assertRaises(OSError):
+                self.service.stock("2317.TW")
+
+    def test_failed_sector_update_keeps_old_data(self):
+        sector = {"key": "a", "grp": "上市", "name": "水泥"}
+        good = [(1, sector, [("1101.TW", "台泥", 24.0, 1.0, 5.0), ("1102.TW", "亞泥", 30.0, -3.0, 5.0)])]
+        for result in (good, [(1, sector, None)]):
+            with patch.object(sources, "fetch_all_sectors", return_value=iter(result)):
+                self.service._load_sectors()
+            self.assertEqual([(s["avg_pct"], s["up"], s["down"]) for s in self.service.sectors()], [(-1.0, 1, 1)])
+        self.assertTrue(self.service.sector_job["error"])
+        self.assertFalse(self.service.sector_job["running"])
+        self.assertEqual(self.service.search("台")[0]["symbol"], "1101.TW")
+
+    def test_http(self):
+        port = self.serve()
+        self.assertEqual(self.call(port, "GET", "/")[0], 200)
+        self.assertEqual(self.call(port, "GET", "/../web.py")[0], 404)
+        self.assertEqual(self.call(port, "GET", "/api/live", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.call(port, "GET", "/api/stock?symbol=bad")[0], 400)
+        for body, headers, status in [('{"symbol":"2412.TW"}', {}, 200), ('{"symbol":"2882.TW"}', {"Origin": "http://evil.example"}, 403), ("[]", {}, 400), ("{", {}, 400), ('{"symbol":5}', {}, 400), ("x" * 20000, {}, 413)]:
+            self.assertEqual(self.call(port, "POST", "/api/watch", body, headers)[0], status, body[:20])
+        symbols = [w["symbol"] for w in self.service.watchlist()]
+        self.assertIn("2412.TW", symbols)
+        self.assertNotIn("2882.TW", symbols)
+
+    def test_ask_streams_and_reports_errors(self):
+        port = self.serve()
+        with patch.object(llm, "stream", return_value=(t for t in ("先等等，", "目標 98765"))):
+            status, text = self.call(port, "POST", "/api/ask", '{"symbol":"2330.TW"}')
+        self.assertEqual((status, [json.loads(x) for x in text.splitlines()]), (200, [{"t": "先等等，"}, {"t": "目標 98765"}, {"done": True, "unknown": ["98765"]}]))
+
+        def broken(prompt):
+            raise llm.LLMError("連不到 Ollama")
+            yield
+        with patch.object(llm, "stream", broken):
+            self.assertIn("連不到 Ollama", self.call(port, "POST", "/api/ask", '{"symbol":"2330.TW"}')[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

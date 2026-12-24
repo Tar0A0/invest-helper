@@ -1,0 +1,254 @@
+"""把資料來源、儲存與分析接起來，並在背景更新。網路與計算都不會擋住畫面的請求。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from datetime import date, datetime, time as clock, timedelta
+from pathlib import Path
+from typing import Any
+
+from stockmate import sources
+from stockmate.analysis import Series, market_trend, report
+from stockmate.market import INDEX, TAIPEI, is_trading_day, last_settled_day, session
+from stockmate.store import Store
+
+log = logging.getLogger("stockmate")
+SYMBOL = re.compile(r"\^TWII|\d{4,6}[A-Z]?\.(TW|TWO)")
+STUDY = json.loads(Path(__file__).with_name("study.json").read_text(encoding="utf-8"))
+RETRY_SECONDS = 1800  # 資料來源還沒更新時，多久再試一次
+
+
+def now() -> datetime:
+    return datetime.now(TAIPEI)
+
+
+class Service:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.quotes: dict[str, sources.Quote] = {}
+        self.errors: dict[str, str] = {}
+        self.viewed = INDEX
+        self.sector_job: dict[str, Any] = {"running": False, "done": 0, "total": 0, "error": None}
+        self.holidays = {r["day"]: r["name"] for r in store.rows("SELECT * FROM holidays")}
+        self.wake = threading.Event()
+        self._sector_lock = threading.Lock()
+        self._sync_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+        self._tried: dict[str, float] = {}
+        self._cache: dict[str, tuple[Any, Series, dict[str, Any]]] = {}
+
+    # ------------------------------------------------------------ 背景更新
+
+    def run_forever(self) -> None:
+        while True:
+            self.wake.clear()
+            for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
+                                ("歷史股價", self._update_history), ("類股", self._update_sectors)):
+                try:
+                    step()
+                    self.errors.pop(label, None)
+                except Exception as exc:  # 背景執行緒不能因為單一來源失敗就停掉
+                    log.warning("%s更新失敗：%s", label, exc)
+                    self.errors[label] = f"{label}更新失敗，稍後會自動再試"
+            self.wake.wait(20)
+
+    def _due(self, key: str, seconds: float) -> bool:
+        if time.monotonic() - self._tried.get(key, -1e9) < seconds:
+            return False
+        self._tried[key] = time.monotonic()
+        return True
+
+    def _update_holidays(self) -> None:
+        today = now().date()
+        for year in {today.year, (today + timedelta(days=14)).year}:
+            if not any(d.startswith(str(year)) for d in self.holidays) and self._due(f"holidays{year}", RETRY_SECONDS):
+                days = sources.fetch_holidays(year)
+                with self.store.db() as c:
+                    c.executemany("INSERT OR REPLACE INTO holidays VALUES (?, ?)", days.items())
+                self.holidays = {**self.holidays, **days}
+
+    def _symbols(self) -> list[str]:
+        return list(dict.fromkeys([INDEX, *(w["symbol"] for w in self.watchlist()), self.viewed]))
+
+    def _update_quotes(self) -> None:
+        wanted = self._symbols()
+        opened = self.session()["state"] == "open"
+        if opened or any(s not in self.quotes for s in wanted) or self._due("quotes", 300):
+            self.quotes = {**self.quotes, **sources.fetch_quotes(wanted)}
+
+    def _update_history(self) -> None:
+        self.analysis(INDEX)
+        failed = []
+
+        def one(symbol: str) -> None:
+            try:
+                self.analysis(symbol)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning("%s 歷史更新失敗：%s", symbol, exc)
+                failed.append(symbol)
+
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(one, self._symbols()[1:]))
+        if failed:
+            raise RuntimeError("、".join(failed))
+
+    def _update_sectors(self) -> None:
+        settled = datetime.combine(last_settled_day(now(), self.holidays), clock(14, 30), TAIPEI)
+        updated = self.store.rows("SELECT MAX(updated_at) AS t FROM sectors")[0]["t"]
+        stale = not updated or datetime.fromisoformat(updated) < settled <= now()
+        if stale and self._due("sectors", RETRY_SECONDS):
+            self.refresh_sectors()
+
+    def refresh_sectors(self) -> None:
+        with self._sector_lock:
+            if self.sector_job["running"]:
+                return
+            self.sector_job = {"running": True, "done": 0, "total": 0, "error": None}
+        threading.Thread(target=self._load_sectors, daemon=True).start()
+
+    def _load_sectors(self) -> None:
+        job, loaded, failed = self.sector_job, [], 0
+        try:
+            for total, sector, stocks in sources.fetch_all_sectors():
+                job["total"], job["done"] = total, job["done"] + 1
+                if stocks is None:
+                    failed += 1
+                else:
+                    loaded.append((sector, stocks))
+            if failed > len(loaded):
+                raise RuntimeError(f"{failed} 個類股抓取失敗")
+            self.store.save_sectors(loaded, now().isoformat(timespec="seconds"))
+        except Exception as exc:
+            log.warning("類股更新失敗：%s", exc)
+            job["error"] = "類股更新失敗，畫面上仍是上次的資料。請稍後再按一次更新。"
+        finally:
+            job["running"] = False
+
+    # ------------------------------------------------------------ 歷史與分析
+
+    def _sync(self, symbol: str) -> None:
+        with self._sync_locks[symbol]:
+            expected = last_settled_day(now(), self.holidays)
+            last = self.store.rows("SELECT MAX(day) AS d FROM bars WHERE symbol = ?", (symbol,))[0]["d"]
+            if last and (last >= expected.isoformat() or not self._due(f"history {symbol}", RETRY_SECONDS)):
+                return
+            try:
+                bars, dividends = sources.fetch_history(symbol)
+                bars = [b for b in bars if b[0] <= expected.isoformat()]  # 盤中那根還沒走完，不拿來判斷
+                if not bars:
+                    raise ValueError(f"查不到 {symbol} 的歷史股價")
+            except (OSError, ValueError):
+                if last:
+                    log.warning("%s 歷史沒有更新，先用到 %s 的資料", symbol, last)
+                    return
+                raise
+            bars = self._fill_gaps(symbol, bars, expected)
+            self.store.save_history(symbol, bars, dividends, now().isoformat())
+
+    def _fill_gaps(self, symbol: str, bars: list[sources.Bar], expected: date) -> list[sources.Bar]:
+        """Yahoo 有時漏掉最近的交易日，用證交所或櫃買中心的官方資料補上。"""
+        # shortcut: 官方價格沒有還原分割，若缺漏剛好碰上分割會有跳空；Yahoo 補齊後隔天會自動更正
+        have = {b[0] for b in bars}
+        recent = [expected - timedelta(days=n) for n in range(10)]
+        missing = {d.isoformat() for d in recent if is_trading_day(d, self.holidays)} - have
+        missing = {d for d in missing if d > bars[0][0]}
+        for month in {d[:7] for d in missing}:
+            try:
+                bars = bars + [b for b in sources.fetch_official_month(symbol, month) if b[0] in missing]
+            except (OSError, ValueError) as exc:
+                log.warning("%s %s 官方日成交抓取失敗：%s", symbol, month, exc)
+        return sorted(bars)
+
+    def analysis(self, symbol: str) -> tuple[Series, dict[str, Any]]:
+        self._sync(symbol)
+        if symbol != INDEX:
+            self._sync(INDEX)
+        stamps = {r["symbol"]: r["synced_at"] for r in self.store.rows("SELECT * FROM sync WHERE symbol IN (?, ?)", (symbol, INDEX))}
+        cached = self._cache.get(symbol)
+        if cached and cached[0] == stamps:
+            return cached[1], cached[2]
+        market = {} if symbol == INDEX else market_trend(self.store.history(INDEX)[0])
+        series = Series(symbol, *self.store.history(symbol), market)
+        result = report(series)
+        self._cache[symbol] = (stamps, series, result)
+        return series, result
+
+    # ------------------------------------------------------------ 給畫面的資料
+
+    def session(self) -> dict[str, str]:
+        index = self.quotes.get(INDEX)
+        return session(now(), self.holidays, index.day if index else None)
+
+    def watchlist(self) -> list[dict[str, Any]]:
+        return self.store.rows("SELECT symbol, name FROM watchlist ORDER BY id")
+
+    def live(self) -> dict[str, Any]:
+        rows = []
+        for item in [{"symbol": INDEX, "name": "加權指數"}, *self.watchlist()]:
+            cached = self._cache.get(item["symbol"])
+            rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"]})
+        return {"session": self.session(), "watchlist": rows, "quotes": {s: asdict(q) for s, q in self.quotes.items()},
+                "sector_job": self.sector_job, "errors": list(self.errors.values())}
+
+    def name_of(self, symbol: str) -> str:
+        if q := self.quotes.get(symbol):
+            return q.name
+        rows = self.store.rows("SELECT name FROM watchlist WHERE symbol = ? UNION ALL SELECT name FROM sector_stocks WHERE symbol = ? LIMIT 1", (symbol, symbol))
+        return rows[0]["name"] if rows else symbol
+
+    def stock(self, symbol: str) -> dict[str, Any]:
+        self.viewed = check_symbol(symbol)
+        if symbol not in self.quotes:
+            try:
+                self.quotes = {**self.quotes, **sources.fetch_quotes([symbol])}
+            except (OSError, ValueError) as exc:
+                log.warning("%s 報價抓取失敗：%s", symbol, exc)  # 沒有即時價仍可分析
+        return self.analysis(symbol)[1] | {"name": self.name_of(symbol)}
+
+    def backtest(self, symbol: str) -> dict[str, Any]:
+        series, result = self.analysis(check_symbol(symbol))
+        return {"name": self.name_of(symbol), "backtest": series.backtest(), "history": result.get("history"),
+                "forecast_check": result.get("forecast_check"), "study": STUDY}
+
+    def search(self, text: str) -> list[dict[str, str]]:
+        text = text.strip().upper()
+        if not text:
+            return []
+        found = self.store.rows(
+            "SELECT DISTINCT symbol, name FROM sector_stocks WHERE instr(symbol, ?) = 1 OR instr(upper(name), ?) ORDER BY length(symbol), symbol LIMIT 8",
+            (text, text))
+        code = text.partition(".")[0]
+        if not found and re.fullmatch(r"\d{4,6}[A-Z]?", code):
+            quotes = sources.fetch_quotes([f"{code}.TW", f"{code}.TWO"])
+            self.quotes = {**self.quotes, **quotes}
+            found = [{"symbol": q.symbol, "name": q.name} for q in quotes.values()]
+        return found
+
+    def watch(self, symbol: str) -> None:
+        if check_symbol(symbol) == INDEX:
+            raise ValueError("加權指數固定顯示，不用加入自選")
+        with self.store.db() as c:
+            c.execute("INSERT OR IGNORE INTO watchlist (symbol, name) VALUES (?, ?)", (symbol, self.name_of(symbol)))
+        self.wake.set()
+
+    def unwatch(self, symbol: str) -> None:
+        with self.store.db() as c:
+            c.execute("DELETE FROM watchlist WHERE symbol = ?", (check_symbol(symbol),))
+
+    def sectors(self) -> list[dict[str, Any]]:
+        return self.store.rows("SELECT * FROM sectors ORDER BY avg_pct DESC")
+
+    def sector(self, key: str) -> list[dict[str, Any]]:
+        return self.store.rows("SELECT symbol, name, price, pct, turnover FROM sector_stocks WHERE key = ? ORDER BY pct DESC", (key,))
+
+
+def check_symbol(symbol: Any) -> str:
+    if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+        raise ValueError("股票代號格式不正確，例如 2330.TW")
+    return symbol
