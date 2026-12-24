@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -21,7 +24,9 @@ from stockmate.store import Store
 
 log = logging.getLogger("stockmate")
 SYMBOL = re.compile(r"\^TWII|\d{4,6}[A-Z]?\.(TW|TWO)")
-STUDY = json.loads(Path(__file__).with_name("study.json").read_text(encoding="utf-8"))
+PACKAGE = Path(__file__).resolve().parent
+ROOT = PACKAGE.parent
+UPDATED = 3  # 結束代碼：程式改版，請 __main__ 重開
 RETRY_SECONDS = 1800  # 資料來源還沒更新時，多久再試一次
 
 
@@ -29,9 +34,34 @@ def now() -> datetime:
     return datetime.now(TAIPEI)
 
 
+def load_study(path: Path) -> dict[str, Any]:
+    """隨程式附的檢驗結果，或每週自動重做的那份，取較新的。"""
+    shipped = json.loads((PACKAGE / "study.json").read_text(encoding="utf-8"))
+    try:
+        local = json.loads(path.read_text(encoding="utf-8"))
+        return local if local.keys() == shipped.keys() and local["to"] > shipped["to"] else shipped
+    except (OSError, ValueError, AttributeError):
+        return shipped
+
+
+def code_files() -> dict[str, float]:
+    return {p.name: p.stat().st_mtime for p in PACKAGE.glob("*.py")}
+
+
+def run_python(*args: str, timeout: float) -> None:
+    subprocess.run([sys.executable, "-X", "utf8", *args], cwd=ROOT, check=True, capture_output=True, timeout=timeout,
+                   stdin=subprocess.DEVNULL,  # 沿用 __main__ 的管線會卡住
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 class Service:
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, supervised: bool = False) -> None:
         self.store = store
+        self.supervised = supervised  # 有 __main__ 看著，才可以為了改版而結束自己
+        self.code = code_files()
+        self.answering: set[Any] = set()  # 正在回答的 AI 請求
+        self.study_path = store.path.with_name("study.json")
+        self.study = load_study(self.study_path)
         self.quotes: dict[str, sources.Quote] = {}
         self.errors: dict[str, str] = {}
         self.viewed = INDEX
@@ -49,7 +79,8 @@ class Service:
         while True:
             self.wake.clear()
             for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
-                                ("歷史股價", self._update_history), ("類股", self._update_sectors)):
+                                ("歷史股價", self._update_history), ("類股", self._update_sectors),
+                                ("準確度檢驗", self._update_study), ("程式", self._apply_new_code)):
                 try:
                     step()
                     self.errors.pop(label, None)
@@ -104,6 +135,26 @@ class Service:
         stale = not updated or datetime.fromisoformat(updated) < settled <= now()
         if stale and self._due("sectors", RETRY_SECONDS):
             self.refresh_sectors()
+
+    def _update_study(self) -> None:
+        """每週收盤後重做一次，用另一個行程計算，畫面不會變慢。"""
+        settled = last_settled_day(now(), self.holidays)
+        if self.session()["state"] == "open" or settled - date.fromisoformat(self.study["to"]) < timedelta(days=7) or not self._due("study", 6 * 3600):
+            return
+        run_python("-m", "stockmate.study", str(self.study_path), timeout=300)
+        self.study = load_study(self.study_path)
+
+    def _apply_new_code(self) -> None:
+        current = code_files()
+        if not self.supervised or current == self.code or time.time() - max(current.values()) < 5 or self.answering or self.sector_job["running"]:
+            return
+        run_python("-c", "import stockmate.web", timeout=30)  # 新程式有錯就繼續用舊的
+        log.info("偵測到新版程式")
+        os._exit(UPDATED)
+
+    def version(self) -> str:
+        static = max(p.stat().st_mtime for p in (PACKAGE / "static").iterdir())
+        return f"{max(self.code.values())}-{static}"
 
     def refresh_sectors(self) -> None:
         with self._sector_lock:
@@ -194,7 +245,7 @@ class Service:
             cached = self._cache.get(item["symbol"])
             rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"]})
         return {"session": self.session(), "watchlist": rows, "quotes": {s: asdict(q) for s, q in self.quotes.items()},
-                "sector_job": self.sector_job, "errors": list(self.errors.values())}
+                "sector_job": self.sector_job, "errors": list(self.errors.values()), "version": self.version()}
 
     def name_of(self, symbol: str) -> str:
         if q := self.quotes.get(symbol):
@@ -213,7 +264,7 @@ class Service:
 
     def backtest(self, symbol: str) -> dict[str, Any]:
         series, result = self.analysis(check_symbol(symbol))
-        return {"name": self.name_of(symbol), "backtest": series.backtest(), "study": STUDY}
+        return {"name": self.name_of(symbol), "backtest": series.backtest(), "study": self.study}
 
     def search(self, text: str) -> list[dict[str, str]]:
         text = text.strip().upper()

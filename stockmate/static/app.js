@@ -95,6 +95,9 @@ async function poll() {
   try {
     if (!document.hidden) {
       state.live = await api("/api/live");
+      const idle = $("stop").hidden && !$("q").value && !$("question").value;
+      if (state.version && state.version !== state.live.version && idle) return location.reload(); // 程式改版，換上新畫面
+      state.version ??= state.live.version;
       const { session, errors, sector_job: job } = state.live;
       setText($("session"), errors.length ? `${session.label}，${errors[0]}` : session.label);
       renderList(); renderPrice(); renderWatch(); renderSectorJob(job);
@@ -356,19 +359,29 @@ function renderSectors() {
 
 // ---------------------------------------------------------------- 判斷準不準
 
+// 檢驗每週自動重做，結論要跟著數字變；t 的絕對值到 2 才算不是運氣
+function proofLead(s) {
+  const { enter, avoid } = s.outcomes, off = Object.values(s.forecast_hit_pct).some((v) => v < 75 || v > 85);
+  return [
+    avoid.excess_pct < 0 && avoid.t <= -2 ? "「先不要買」有參考價值，之後的表現明顯比較差。" : "「先不要買」目前看不出參考價值。",
+    enter.excess_pct > 0 && enter.t >= 2 ? "「可以考慮買」只有小幅優勢。" : "「可以考慮買」目前看不出優勢。",
+    `照規則進出，${s.stocks} 檔裡有 ${s.beat_hold} 檔賺得比一直抱著多，${s.rule_drawdown_pct < s.hold_drawdown_pct ? "好處是跌得比較少。" : "也沒有跌得比較少。"}`,
+    off ? "注意：價格區間最近估得不準，請保守看待。" : "",
+  ].join("");
+}
 async function loadProof() {
   const symbol = state.symbol;
   setText($("bt-h"), ""); setText($("bt-text"), "計算中"); $("curve").replaceChildren();
   try {
     const { name, study: s, backtest: b } = await api(`/api/backtest?symbol=${encodeURIComponent(symbol)}`, { timeout: 45000 });
     if (symbol !== state.symbol) return;
-    setText($("proof-lead"), `「先不要買」最有參考價值，「可以考慮買」只有小幅優勢。照規則進出的好處是跌得比較少，不是賺得比較多：${s.stocks} 檔裡只有 ${s.beat_hold} 檔贏過一直抱著。`);
+    setText($("proof-lead"), proofLead(s));
     const signed = (v, unit) => `${v > 0 ? "+" : ""}${v}${unit}`;
     $("study").replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["出現這個判斷之後一個月", "平均報酬", "上漲的比例", "比同一天其他股票"].map((t, i) => el("th", { class: i ? "n" : "" }, t)))),
       el("tbody", {}, ...["enter", "wait", "avoid", "all"].map((k) => { const o = s.outcomes[k]; return el("tr", {},
         el("td", {}, VERDICT[k] || "任何一天買進"), el("td", { class: "n" }, signed(o.mean_pct, "%")), el("td", { class: "n" }, `${o.up_pct}%`),
         el("td", { class: "n" }, o.excess_pct == null ? "" : signed(o.excess_pct, " 個百分點"))); }))));
-    setText($("study-note"), `${s.stocks} 檔股票，${s.from} 到 ${s.to}，含息。最大跌幅的中位數，照規則是 ${s.rule_drawdown_pct}%，一直抱著是 ${s.hold_drawdown_pct}%。這些都是現在仍在交易的股票，沒有算進已下市的，所以報酬偏樂觀。`);
+    setText($("study-note"), `${s.stocks} 檔股票，${s.from} 到 ${s.to}，含息，每週自動重新檢驗。最大跌幅的中位數，照規則是 ${s.rule_drawdown_pct}%，一直抱著是 ${s.hold_drawdown_pct}%。這些都是現在仍在交易的股票，沒有算進已下市的，所以報酬偏樂觀。`);
     $("hits").replaceChildren(...[["5", "一週後"], ["20", "一個月後"], ["60", "三個月後"]].map(([h, t]) =>
       el("div", {}, el("span", {}, t), el("b", {}, `${s.forecast_hit_pct[h]}%`))));
     setText($("bt-h"), `${name}：照規則進出和一直抱著`);

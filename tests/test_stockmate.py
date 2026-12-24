@@ -1,7 +1,9 @@
 import json
 import math
 import random
+import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -13,7 +15,8 @@ from unittest.mock import patch
 from stockmate import llm, sources
 from stockmate.analysis import AVOID, ENTER, MIN_BARS, Series, market_trend, report
 from stockmate.market import INDEX, TAIPEI, last_settled_day, round_down_to_tick, sell_tax_rate, session
-from stockmate.service import Service
+from stockmate.__main__ import autostart
+from stockmate.service import UPDATED, Service, load_study
 from stockmate.store import Store
 from stockmate.web import Server, make_handler
 
@@ -235,6 +238,46 @@ class AppTest(unittest.TestCase):
         self.assertTrue(self.service.sector_job["error"])
         self.assertFalse(self.service.sector_job["running"])
         self.assertEqual(self.service.search("台")[0]["symbol"], "1101.TW")
+
+    def test_study_is_redone_weekly_only_when_market_is_closed(self):
+        self.service.study = self.service.study | {"to": "2026-12-17"}
+        with patch("stockmate.service.run_python") as run:
+            for when, calls in (("2026-12-24T10:00", 0), ("2026-12-23T20:00", 0), ("2026-12-24T20:00", 1), ("2026-12-24T20:01", 1)):
+                self.now = at(when)
+                self.service._update_study()
+                self.assertEqual(run.call_count, calls, when)
+
+    def test_broken_or_older_study_file_is_ignored(self):
+        path = self.dir / "study.json"
+        shipped = load_study(path)
+        for text, to in (("{", shipped["to"]), ("{}", shipped["to"]), (json.dumps(shipped | {"to": "2000-01-01"}), shipped["to"]), (json.dumps(shipped | {"to": "2999-01-01"}), "2999-01-01")):
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(load_study(path)["to"], to)
+
+    def test_new_code_restarts_only_when_safe(self):
+        self.service.code = {"old.py": 0.0}
+        with patch("stockmate.service.os._exit") as leave, patch("stockmate.service.run_python") as check, patch("stockmate.service.code_files", return_value={"web.py": 1.0}):
+            self.service._apply_new_code()  # 沒有人看著，不可以結束
+            self.service.supervised = True
+            self.service.answering.add(1)
+            self.service._apply_new_code()  # AI 還在回答
+            self.service.answering.clear()
+            check.side_effect = subprocess.CalledProcessError(1, "python")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.service._apply_new_code()  # 新程式有錯
+            leave.assert_not_called()
+            check.side_effect = None
+            self.service._apply_new_code()
+            leave.assert_called_once_with(UPDATED)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_autostart_and_single_instance(self):
+        autostart(True, self.dir)
+        self.assertIn("-m stockmate", (self.dir / "StockMate.cmd").read_text(encoding="mbcs"))
+        autostart(False, self.dir)
+        self.assertFalse((self.dir / "StockMate.cmd").exists())
+        with self.assertRaises(OSError):
+            Server(("127.0.0.1", self.serve()), make_handler(self.service))
 
     def test_http(self):
         port = self.serve()

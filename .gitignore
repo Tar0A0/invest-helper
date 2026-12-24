@@ -10,6 +10,7 @@ secrets.json
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/study.json
 
 # Python 快取與虛擬環境
 __pycache__/

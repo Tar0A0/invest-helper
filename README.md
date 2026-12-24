@@ -12,6 +12,8 @@ python -m stockmate
 
 打開 http://127.0.0.1:8000。要換連接埠就加在後面，例如 `python -m stockmate 8080`。第一次啟動會抓 10 年歷史股價與類股，約半分鐘。
 
+要每次登入 Windows 都自動啟動，執行 `python -m stockmate autostart`；取消則是 `python -m stockmate autostart off`。它會在工作列開一個縮小的視窗，關掉視窗就停止。
+
 AI 是選用功能：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull qwen3.5:9b`。要換模型，把 `.env.example` 複製成 `.env` 修改。只允許本機位址與本機模型。
 
 ## 三個畫面
@@ -31,6 +33,14 @@ AI 是選用功能：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull 
 | 先等等 | 其他情況 |
 
 未來區間用過去約 5 年的漲跌分布，按目前波動縮放，再依過去的命中率持續校正，目標是 80% 落在範圍內。停損價是收盤減兩倍的 14 日平均波幅。
+
+## 自動更新
+
+程式開著時：
+
+- 盤中約每 20 秒更新報價；14:05 後納入當天日線並重算判斷、校正價格區間；14:30 後更新類股。
+- 每週收盤後重做一次準確度檢驗，存在 `data/study.json`。
+- 當掉會自動重開。`stockmate/` 裡的程式改了會自動套用，網頁也會自己重新整理；新程式無法載入時繼續用舊的。
 
 ## 要知道的限制
 

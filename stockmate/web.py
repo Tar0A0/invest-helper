@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 import threading
 from contextlib import closing
 from dataclasses import asdict
@@ -13,10 +15,10 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from stockmate import llm
-from stockmate.service import Service
+from stockmate.service import ROOT, UPDATED, Service
 from stockmate.store import Store
 
-ROOT = Path(__file__).resolve().parents[1]
+ALREADY_RUNNING = 4  # 結束代碼：連接埠已被使用
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/styles.css": ("styles.css", "text/css")}
 MAX_BODY = 16_384
@@ -25,6 +27,7 @@ log = logging.getLogger("stockmate")
 
 class Server(ThreadingHTTPServer):
     request_queue_size = 128  # 預設 5，同時開幾個分頁就會有連線被拒絕
+    allow_reuse_address = os.name != "nt"  # Windows 上開著會讓兩個股伴同時搶同一個連接埠
 
 
 def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
@@ -136,6 +139,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
 
             self._head(200, "application/x-ndjson")
             answer = ""
+            service.answering.add(self)
             try:
                 # 使用者按停止時 send 會失敗，closing 跟著關掉和模型的連線
                 with closing(llm.stream(f"資料：\n{source}\n\n問題：{question}")) as parts:
@@ -150,14 +154,20 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                     pass
             except ConnectionError:
                 pass
+            finally:
+                service.answering.discard(self)
 
     return Handler
 
 
-def main(port: int = 8000, data: Path = ROOT / "data") -> None:
+def main(port: int = 8000, data: Path = ROOT / "data", supervised: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    service = Service(Store(data / "market.db", legacy=data / "stockmate.db"))
-    server = Server(("127.0.0.1", port), make_handler(service))
+    service = Service(Store(data / "market.db", legacy=data / "stockmate.db"), supervised)
+    try:
+        server = Server(("127.0.0.1", port), make_handler(service))
+    except OSError as exc:
+        print(f"無法使用連接埠 {port}，股伴可能已經在執行：http://127.0.0.1:{port}（{exc}）", flush=True)
+        sys.exit(ALREADY_RUNNING)
     threading.Thread(target=service.run_forever, daemon=True).start()
     print(f"股伴已啟動：http://127.0.0.1:{port}（按 Ctrl+C 結束）", flush=True)
     try:

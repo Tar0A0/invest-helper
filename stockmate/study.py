@@ -1,4 +1,4 @@
-"""用多檔股票的 10 年歷史檢驗判斷規則與未來區間，結果寫進 study.json。改了 analysis.py 的規則就要重跑：
+"""用多檔股票的 10 年歷史檢驗判斷規則與未來區間，結果寫進 study.json。程式每週會自動重做一次；改了 analysis.py 的規則就要手動重跑：
 
     python -m stockmate.study
 """
@@ -9,6 +9,7 @@ import json
 import math
 import statistics
 from collections import defaultdict
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -24,11 +25,21 @@ RESULT = Path(__file__).with_name("study.json")
 HORIZON = 20
 
 
-def main() -> None:
+def history(symbol: str) -> tuple:
+    try:
+        return fetch_history(symbol)
+    except (OSError, ValueError) as exc:  # 可能已下市或暫時抓不到
+        print(f"略過 {symbol}：{exc}", file=sys.stderr)
+        return [], {}
+
+
+def main(path: Path = RESULT) -> None:
     market = market_trend(fetch_history(INDEX)[0])
     with ThreadPoolExecutor(4) as pool:
-        histories = list(pool.map(fetch_history, SYMBOLS))
-    series = [Series(symbol, bars, dividends, market) for symbol, (bars, dividends) in zip(SYMBOLS, histories)]
+        histories = list(pool.map(history, SYMBOLS))
+    series = [Series(symbol, bars, dividends, market) for symbol, (bars, dividends) in zip(SYMBOLS, histories) if bars]
+    if len(series) < 50:
+        raise RuntimeError(f"只抓到 {len(series)} 檔，太少，保留上次的結果")
     outcomes = [o for s in series for o in s.outcomes(HORIZON)]
     summary = summarize_outcomes(outcomes)
 
@@ -52,9 +63,12 @@ def main() -> None:
         "rule_drawdown_pct": round(statistics.median(b["rule"]["drawdown_pct"] for b in tests)),
         "hold_drawdown_pct": round(statistics.median(b["hold"]["drawdown_pct"] for b in tests)),
     }
-    RESULT.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(RESULT.read_text(encoding="utf-8"))
+    text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    temp = path.with_suffix(".tmp")
+    temp.write_text(text, encoding="utf-8")
+    temp.replace(path)  # 中途關掉也不會留下寫到一半的檔案
+    print(text)
 
 
 if __name__ == "__main__":
-    main()
+    main(*map(Path, sys.argv[1:]))
