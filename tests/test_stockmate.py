@@ -186,7 +186,7 @@ class AppTest(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.now = at("2026-12-24T15:00")
         for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(sources, "fetch_warnings", return_value=[]), patch.object(sources, "fetch_exdates", return_value=[]),
-                  patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s: (bars(300), {}))):
+                  patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s, years=10: (bars(300), {}))):
             p.start()
             self.addCleanup(p.stop)
         self.service = Service(Store(self.dir / "market.db"))
@@ -370,6 +370,30 @@ class AppTest(unittest.TestCase):
             with self.service.store.db() as c:
                 c.execute("INSERT INTO dividends VALUES ('2412.TW', '2026-12-28', 4.0)")
             self.assertEqual(self.service.holdings()["2412.TW"]["dividends"], 4)  # 兩個來源都有時不重複扣
+
+    def test_scan_lists_only_matching_stocks_once_a_day(self):
+        names = ["1001.TW", "1002.TW", "1003.TW", "1004.TW", "0050.TW"]
+        with patch.object(sources, "fetch_all_sectors", return_value=iter([(1, {"key": "a", "grp": "上市", "name": "x"}, [(s, s, 1.0, 1.0, 9.0) for s in names])])):
+            self.service._load_sectors()
+        with self.service.store.db() as c:
+            c.execute("INSERT INTO warnings VALUES ('1003.TW', 'notice', '2026-12-24', '2026-12-24', '')")
+        good = {"long": True, "short": True, "cool": True, "calm": True, "liquid": True}
+        for market, ready in ((False, 0), (True, 1)):
+            def checks(series, i, market=market):
+                return good | {"market": market, "short": series.symbol != "1002.TW"}
+            with patch("stockmate.service.Series.checks", checks), patch.object(sources, "fetch_history", side_effect=lambda s, years=10: (bars(300), {})) as fetch:
+                self.service.analysis(INDEX)
+                self.service._scan()
+                calls = fetch.call_count
+                self.service._tried.clear()
+                self.service._scan()
+                self.assertEqual(fetch.call_count, calls)  # 同一天不重抓
+            self.assertEqual([(p["symbol"], p["ready"]) for p in self.service.today()["picks"]], [("1001.TW", ready), ("1004.TW", ready)])
+            with self.service.store.db() as c:
+                c.execute("DELETE FROM scans")
+        with patch.object(sources, "fetch_history", side_effect=OSError("down")), self.assertRaises(RuntimeError):
+            self.service._scan()
+        self.assertEqual(len(self.service.today()["picks"]), 2)  # 抓不到時保留上次的結果
 
     def test_http(self):
         port = self.serve()

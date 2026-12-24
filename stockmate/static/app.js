@@ -386,6 +386,25 @@ function renderSectors() {
   }));
 }
 
+// ---------------------------------------------------------------- 今天重點
+
+async function loadToday() {
+  try {
+    const { scan, picks, outcomes } = await api("/api/today");
+    if (!scan) { setText($("picks-lead"), "每個交易日 14:30 後會自動檢查，第一次約需半分鐘，完成後就會出現在這裡。"); return; }
+    const ready = picks.filter((p) => p.ready), shown = ready.length ? ready : picks, { enter, all } = outcomes;
+    setText($("picks-lead"), ready.length ? `成交最熱絡的 ${scan.scanned} 檔裡，有 ${ready.length} 檔條件都符合。這是研究的起點，不是買進清單。`
+      : picks.length ? `今天沒有條件都符合的股票，因為整體股市還在三個月平均之下。下面 ${picks.length} 檔只差這一項，股市轉強之前先觀察，不要買。`
+      : `今天查了 ${scan.scanned} 檔，沒有條件符合的股票。沒有好機會時，不買也是一種選擇。`);
+    $("picks").replaceChildren(...(shown.length ? [el("table", {},
+      el("thead", {}, el("tr", {}, ...["股票", "收盤價", "平均每天成交", "停損價"].map((t, i) => el("th", { class: i ? "n" : "" }, t)))),
+      el("tbody", {}, ...shown.map((p) => el("tr", {},
+        el("td", {}, el("button", { type: "button", onclick: () => openStock(p.symbol) }, `${p.name} ${p.symbol.split(".")[0]}`)),
+        el("td", { class: "n" }, price(p.close)), el("td", { class: "n" }, `${fmt(p.turnover / 1e8, 1)} 億`), el("td", { class: "n" }, price(p.stop))))))] : []));
+    setText($("picks-note"), `依 ${scan.day} 收盤，不含 ETF、注意股與處置股。過去條件都符合的股票，一個月後平均 ${enter.mean_pct > 0 ? "+" : ""}${enter.mean_pct}%，任何一天買進平均 ${all.mean_pct > 0 ? "+" : ""}${all.mean_pct}%，差距不大。`);
+  } catch (err) { notice(explain(err)); }
+}
+
 // ---------------------------------------------------------------- 判斷準不準
 
 // 檢驗每週自動重做，結論要跟著數字變；t 的絕對值到 2 才算不是運氣
@@ -437,18 +456,20 @@ function drawCurve(curve) {
 
 // ---------------------------------------------------------------- 換頁
 
+const PAGES = ["today", "stock", "sectors", "proof"];
 function route() {
   const [tab, raw] = location.hash.slice(1).split("/");
-  const page = ["stock", "sectors", "proof"].includes(tab) ? tab : "stock";
+  const page = PAGES.includes(tab) ? tab : "today";
   let symbol = state.symbol;
   try { if (raw) symbol = decodeURIComponent(raw); } catch { /* 網址打錯就維持原本的股票 */ }
   const changed = symbol !== state.symbol;
   state.symbol = symbol;
   notice("");
-  for (const id of ["stock", "sectors", "proof"]) $(id).hidden = id !== page;
+  for (const id of PAGES) $(id).hidden = id !== page;
   for (const a of document.querySelectorAll("[data-tab]")) markCurrent(a, a.dataset.tab === page);
   if (state.live) renderList();
   if (page === "stock") { if (changed || !state.report) loadStock(symbol); else drawChart(); }
+  if (page === "today") loadToday();
   if (page === "sectors") loadSectors();
   if (page === "proof") loadProof();
 }

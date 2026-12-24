@@ -101,6 +101,7 @@ tr.on { background: var(--mist); }
 #sector-state { margin: 4px 0 14px; } .sector-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-top: 16px; align-items: start; }
 .sector-cols > div { max-height: 70vh; overflow-y: auto; } #members h2 { padding: 4px 10px; }
 .lead { font-size: 20px; max-width: 38em; margin-top: 8px; }
+#today section { margin-top: 24px; } #picks-lead { margin: 4px 0 12px; max-width: 46em; } #picks-note { margin-top: 8px; }
 #study { margin: 8px 0; } #bt-text { margin: 6px 0 12px; max-width: 46em; }
 
 @media (max-width: 860px) {

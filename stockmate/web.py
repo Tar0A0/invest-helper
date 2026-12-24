@@ -33,6 +33,7 @@ class Server(ThreadingHTTPServer):
 def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
     gets = {
         "/api/live": lambda q: service.live(),
+        "/api/today": lambda q: service.today(),
         "/api/stock": lambda q: service.stock(q.get("symbol", "")),
         "/api/backtest": lambda q: service.backtest(q.get("symbol", "")),
         "/api/search": lambda q: service.search(q.get("q", "")),

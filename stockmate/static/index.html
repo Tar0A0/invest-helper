@@ -20,11 +20,20 @@
 </aside>
 <div class="main">
   <nav class="tabs" aria-label="功能">
+    <a href="#today" data-tab="today">今天重點</a>
     <a href="#stock" data-tab="stock">進場分析</a>
     <a href="#sectors" data-tab="sectors">類股</a>
     <a href="#proof" data-tab="proof">判斷準不準</a>
   </nav>
   <p id="notice" class="notice" role="alert" hidden></p>
+
+  <main id="today" hidden>
+    <h1>今天重點</h1>
+    <section aria-labelledby="picks-h"><h2 id="picks-h">條件符合的股票</h2>
+      <p id="picks-lead"></p>
+      <div id="picks" class="scroll"></div>
+      <p id="picks-note" class="muted"></p></section>
+  </main>
 
   <main id="stock" hidden>
     <header class="stock-head">

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from stockmate import sources
-from stockmate.analysis import Series, market_trend, report
+from stockmate.analysis import ENTER, Series, market_trend, report
 from stockmate.market import INDEX, TAIPEI, is_trading_day, last_settled_day, round_down_to_tick, session
 from stockmate.notify import notify
 from stockmate.store import Store
@@ -79,19 +79,30 @@ class Service:
     # ------------------------------------------------------------ 背景更新
 
     def run_forever(self) -> None:
+        """即時報價與停損提醒自己一條執行緒，不會被要跑幾十秒的工作拖慢。"""
+        first = True
         while True:
             self.wake.clear()
-            for label, step in (("休市表", self._update_holidays), ("即時報價", self._update_quotes),
-                                ("歷史股價", self._update_history), ("類股", self._update_sectors), ("預測成績", self._track_predictions),
-                                ("注意股與處置股", self._update_warnings), ("除權息", self._update_exdates),
-                                ("準確度檢驗", self._update_study), ("程式", self._apply_new_code)):
-                try:
-                    step()
-                    self.errors.pop(label, None)
-                except Exception as exc:  # 背景執行緒不能因為單一來源失敗就停掉
-                    log.warning("%s更新失敗：%s", label, exc)
-                    self.errors[label] = f"{label}更新失敗，稍後會自動再試"
+            self._run(("休市表", self._update_holidays), ("即時報價", self._update_quotes), ("歷史股價", self._update_history), ("類股", self._update_sectors))
+            if first:  # 等休市表與歷史股價就緒，慢的工作才開始
+                threading.Thread(target=self._run_slow_forever, daemon=True).start()
+                first = False
             self.wake.wait(20)
+
+    def _run_slow_forever(self) -> None:
+        while True:
+            self._run(("預測成績", self._track_predictions), ("注意股與處置股", self._update_warnings), ("除權息", self._update_exdates),
+                      ("選股", self._scan), ("準確度檢驗", self._update_study), ("程式", self._apply_new_code))
+            time.sleep(20)
+
+    def _run(self, *steps: tuple[str, Any]) -> None:
+        for label, step in steps:
+            try:
+                step()
+                self.errors.pop(label, None)
+            except Exception as exc:  # 背景執行緒不能因為單一來源失敗就停掉
+                log.warning("%s更新失敗：%s", label, exc)
+                self.errors[label] = f"{label}更新失敗，稍後會自動再試"
 
     def _due(self, key: str, seconds: float) -> bool:
         if time.monotonic() - self._tried.get(key, -1e9) < seconds:
@@ -149,10 +160,9 @@ class Service:
             raise RuntimeError("、".join(failed))
 
     def _update_sectors(self) -> None:
-        settled = datetime.combine(last_settled_day(now(), self.holidays), clock(14, 30), TAIPEI)
-        updated = self.store.rows("SELECT MAX(updated_at) AS t FROM sectors")[0]["t"]
-        stale = not updated or datetime.fromisoformat(updated) < settled <= now()
-        if stale and self._due("sectors", RETRY_SECONDS):
+        ready_at = datetime.combine(last_settled_day(now(), self.holidays), clock(14, 30), TAIPEI)
+        updated = self._sectors_updated()
+        if (not updated or updated < ready_at <= now()) and self._due("sectors", RETRY_SECONDS):
             self.refresh_sectors()
 
     def _every_two_hours(self, key: str, load: Any) -> Any:
@@ -217,6 +227,50 @@ class Service:
         spans = {r["days"]: r for r in self.store.rows(
             "SELECT days, COUNT(*) AS made, COUNT(due) AS checked, COALESCE(SUM(actual BETWEEN low AND high), 0) AS hits FROM predictions GROUP BY days")}
         return {"since": self.store.rows("SELECT MIN(day) AS d FROM predictions")[0]["d"], "spans": spans}
+
+    def _sectors_updated(self) -> datetime | None:
+        updated = self.store.rows("SELECT MAX(updated_at) AS t FROM sectors")[0]["t"]
+        return datetime.fromisoformat(updated) if updated else None
+
+    def _scan(self) -> None:
+        """每個交易日收盤後，從成交最熱絡的 200 檔股票（不含 ETF）找出條件符合的。"""
+        day = last_settled_day(now(), self.holidays)
+        updated = self._sectors_updated()
+        if (not updated or updated < datetime.combine(day, clock(14, 30), TAIPEI) or self.sector_job["running"]
+                or self.store.rows("SELECT 1 FROM scans WHERE day = ?", (day.isoformat(),)) or not self._due("scan", RETRY_SECONDS)):
+            return
+        stocks = self.store.rows("SELECT symbol, name, MAX(turnover) FROM sector_stocks WHERE symbol GLOB '[1-9][0-9][0-9][0-9].*' "
+                                 "AND turnover > 0 GROUP BY symbol ORDER BY 3 DESC LIMIT 200")
+        market, warned = market_trend(self.store.history(INDEX)[0]), self.warnings()
+
+        def check(stock: dict[str, Any]) -> tuple | bool:
+            try:
+                bars, _ = sources.fetch_history(stock["symbol"], 2)  # 判斷只需要最近一年多
+            except (OSError, ValueError):
+                return False
+            bars = [b for b in bars if b[0] <= day.isoformat()]
+            if not bars or bars[-1][0] != day.isoformat():
+                return False
+            series = Series(stock["symbol"], bars, {}, market)
+            if not series.verdicts[-1] or stock["symbol"] in warned or not all(ok for k, ok in series.checks(len(bars) - 1).items() if k != "market"):
+                return True
+            r = report(series)
+            return stock["symbol"], stock["name"], r["close"], series.turnover[-1], r["stop"], r["verdict"] == ENTER
+
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(check, stocks))
+        checked = [r for r in results if r]
+        if len(checked) < len(stocks) * 0.8 or not checked:
+            raise RuntimeError(f"{len(stocks)} 檔只查到 {len(checked)} 檔")
+        with self.store.db() as c:
+            c.execute("DELETE FROM picks")
+            c.executemany("INSERT INTO picks VALUES (?, ?, ?, ?, ?, ?)", [r for r in checked if r is not True])
+            c.execute("INSERT INTO scans VALUES (?, ?)", (day.isoformat(), len(checked)))
+
+    def today(self) -> dict[str, Any]:
+        scan = self.store.rows("SELECT * FROM scans ORDER BY day DESC LIMIT 1")
+        return {"scan": scan[0] if scan else None, "picks": self.store.rows("SELECT * FROM picks ORDER BY ready DESC, turnover DESC, symbol"),
+                "outcomes": self.study["outcomes"]}
 
     def _update_study(self) -> None:
         """每週收盤後重做一次，用另一個行程計算，畫面不會變慢。"""

@@ -150,8 +150,8 @@ def parse_history(payload: dict[str, Any]) -> tuple[list[Bar], dict[str, float]]
     return [bars[d] for d in sorted(bars)], dividends
 
 
-def fetch_history(symbol: str) -> tuple[list[Bar], dict[str, float]]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?range=10y&interval=1d&events=div"
+def fetch_history(symbol: str, years: int = 10) -> tuple[list[Bar], dict[str, float]]:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?range={years}y&interval=1d&events=div"
     return parse_history(json.loads(fetch(url, timeout=12)))
 
 
