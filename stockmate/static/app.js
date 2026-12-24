@@ -75,7 +75,7 @@ function renderList() {
     vd.className = `vd ${broken ? "broken" : item.verdict || ""}`;
     setText(ch, c == null ? "" : pct(c));
     ch.className = `ch ${tone(c)}`;
-    markCurrent(row, item.symbol === state.symbol);
+    markCurrent(row, item.symbol === state.symbol && !$("stock").hidden);
   }
   for (const row of [...list.children]) if (!seen.has(row.dataset.symbol)) row.remove();
 }
@@ -105,6 +105,9 @@ async function poll() {
       const { session, errors, sector_job: job } = state.live;
       setText($("session"), errors.length ? `${session.label}，${errors[0]}` : session.label);
       renderList(); renderPrice(); renderWatch(); renderSectorJob(job);
+      const stamp = JSON.stringify(state.live.today) + state.live.watchlist.map((w) => w.as_of);
+      if (state.todayStamp !== stamp && !$("today").hidden) loadToday();
+      state.todayStamp = stamp;
       if (session.state === "open") wait = 10000;
       if (job.running) wait = 1500;
       else if (state.live.watchlist.some((w) => !w.as_of)) wait = 3000;
@@ -390,7 +393,12 @@ function renderSectors() {
 
 async function loadToday() {
   try {
-    const { scan, picks, outcomes } = await api("/api/today");
+    const { scan, picks, outcomes, digest: latest, digest_error: failed, events, as_of: day } = await api("/api/today");
+    const digest = events.length && latest?.day === day ? latest : null;
+    $("events").replaceChildren(...(events.length ? events : [day ? `${day} 收盤後，自選股沒有需要留意的變化，判斷和前一個交易日一樣。` : "正在讀取自選股。"]).map((t) => el("li", {}, t)));
+    $("digest").hidden = !digest; setText($("digest"), digest?.text || "");
+    setText($("digest-note"), digest ? `本機 AI 依 ${digest.day} 收盤整理。${digest.unknown.length ? `其中 ${digest.unknown.join("、")} 不在資料裡，可能是 AI 算錯。` : "AI 可能說錯，以上面列出的變化為準。"}`
+      : failed ? `AI 還沒寫重點：${failed}約半小時後會自動再試。` : "有變化的日子，本機 AI 會在 14:45 後自動寫一段說明放在這裡。");
     if (!scan) { setText($("picks-lead"), "每個交易日 14:30 後會自動檢查，第一次約需半分鐘，完成後就會出現在這裡。"); return; }
     const ready = picks.filter((p) => p.ready), shown = ready.length ? ready : picks, { enter, all } = outcomes;
     setText($("picks-lead"), ready.length ? `成交最熱絡的 ${scan.scanned} 檔裡，有 ${ready.length} 檔條件都符合。這是研究的起點，不是買進清單。`

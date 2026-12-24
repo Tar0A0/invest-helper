@@ -185,7 +185,7 @@ class AppTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.now = at("2026-12-24T15:00")
-        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(sources, "fetch_warnings", return_value=[]), patch.object(sources, "fetch_exdates", return_value=[]),
+        for p in (patch("stockmate.service.now", lambda: self.now), patch.object(sources, "fetch_quotes", return_value={}), patch("stockmate.service.notify"), patch.object(llm, "stream", side_effect=llm.LLMError("沒開")), patch.object(sources, "fetch_warnings", return_value=[]), patch.object(sources, "fetch_exdates", return_value=[]),
                   patch.object(sources, "fetch_official_month", return_value=[]), patch.object(sources, "fetch_history", side_effect=lambda s, years=10: (bars(300), {}))):
             p.start()
             self.addCleanup(p.stop)
@@ -394,6 +394,44 @@ class AppTest(unittest.TestCase):
         with patch.object(sources, "fetch_history", side_effect=OSError("down")), self.assertRaises(RuntimeError):
             self.service._scan()
         self.assertEqual(len(self.service.today()["picks"]), 2)  # 抓不到時保留上次的結果
+
+    def test_digest_is_written_once_from_computed_facts(self):
+        with self.service.store.db() as c:
+            c.execute("DELETE FROM watchlist WHERE symbol != '2330.TW'")
+            c.execute("INSERT INTO warnings VALUES ('2330.TW', 'punish', '2026-12-24', '2026-12-29', '')")
+            c.execute("INSERT INTO exdates VALUES ('2330.TW', '2026-12-28', '息', 5)")
+        self.service.analysis(INDEX)
+        self.service.analysis("2330.TW")
+        series, result = self.service._cache["2330.TW"][1:]
+        result["verdict"], series.verdicts[-2] = AVOID, ENTER
+        index = self.service._cache[INDEX][1]
+        index.verdicts[-2] = index.verdicts[-1]
+        self.now = at("2026-12-24T14:44")
+        self.service._write_digest()
+        self.assertIsNone(self.service.digest_error)  # 還沒到時間
+        self.now = at("2026-12-24T14:45")
+        self.service._write_digest()
+        self.assertEqual((self.service.today()["digest"], self.service.today()["digest_error"]), (None, "沒開"))
+        self.service._tried.clear()
+        with patch.object(llm, "stream", return_value=iter(["今天", "目標 98765"])) as ask:
+            self.service._write_digest()
+            self.service._tried.clear()
+            self.service._write_digest()
+            self.assertEqual(ask.call_count, 1)
+            with self.service.store.db() as c:
+                c.execute("DELETE FROM digests")
+            with patch.object(self.service, "_summary", return_value=(["x"], [])):
+                self.service._tried.clear()
+                self.service._write_digest()
+            self.assertEqual(ask.call_count, 1)  # 沒有變化就不叫 AI
+            with self.service.store.db() as c:
+                c.execute("INSERT INTO digests VALUES ('2026-12-24', '今天目標 98765', '[\"98765\"]')")
+        today = self.service.today()
+        self.assertEqual((today["digest"]["text"], today["digest"]["unknown"]), ("今天目標 98765", ["98765"]))
+        self.assertEqual(today["events"], ["台積電：判斷從「可以考慮買」變成「先不要買」", "台積電：是處置股，交易所限制買賣到 2026-12-29，想賣時不一定能馬上賣掉",
+                                           "台積電：2026-12-28 除息，當天股價會先扣掉股利，看起來下跌是正常的"])
+        for event in today["events"]:
+            self.assertIn(event.split("：", 1)[1], ask.call_args[0][0])
 
     def test_http(self):
         port = self.serve()

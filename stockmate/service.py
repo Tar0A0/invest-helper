@@ -18,7 +18,7 @@ from datetime import date, datetime, time as clock, timedelta
 from pathlib import Path
 from typing import Any
 
-from stockmate import sources
+from stockmate import llm, sources
 from stockmate.analysis import ENTER, Series, market_trend, report
 from stockmate.market import INDEX, TAIPEI, is_trading_day, last_settled_day, round_down_to_tick, session
 from stockmate.notify import notify
@@ -70,6 +70,7 @@ class Service:
         self.viewed = INDEX
         self.sector_job: dict[str, Any] = {"running": False, "done": 0, "total": 0, "error": None}
         self.holidays = {r["day"]: r["name"] for r in store.rows("SELECT * FROM holidays")}
+        self.digest_error: str | None = None
         self.wake = threading.Event()
         self._sector_lock = threading.Lock()
         self._sync_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -92,7 +93,7 @@ class Service:
     def _run_slow_forever(self) -> None:
         while True:
             self._run(("預測成績", self._track_predictions), ("注意股與處置股", self._update_warnings), ("除權息", self._update_exdates),
-                      ("選股", self._scan), ("準確度檢驗", self._update_study), ("程式", self._apply_new_code))
+                      ("選股", self._scan), ("AI 重點", self._write_digest), ("準確度檢驗", self._update_study), ("程式", self._apply_new_code))
             time.sleep(20)
 
     def _run(self, *steps: tuple[str, Any]) -> None:
@@ -267,9 +268,55 @@ class Service:
             c.executemany("INSERT INTO picks VALUES (?, ?, ?, ?, ?, ?)", [r for r in checked if r is not True])
             c.execute("INSERT INTO scans VALUES (?, ?)", (day.isoformat(), len(checked)))
 
+    def _summary(self) -> tuple[list[str], list[str]]:
+        """（每檔一行的事實, 需要留意的變化）。都由程式算出，AI 只負責改寫成文字。"""
+        facts, events, warnings = [], [], self.warnings()
+        holdings, today = self.holdings(), now().date()
+        for item in [{"symbol": INDEX, "name": "加權指數"}, *self.watchlist()]:
+            symbol, name, cached = item["symbol"], item["name"], self._cache.get(item["symbol"])
+            if not cached or not cached[2]["verdict"]:
+                continue
+            series, r = cached[1], cached[2]
+            before, held, notes = series.verdicts[-2], holdings.get(symbol), []
+            if before and before != r["verdict"]:
+                notes.append(f"判斷從「{llm.LABELS[before]}」變成「{llm.LABELS[r['verdict']]}」")
+            if held and r["close"] <= held["stop"]:
+                notes.append(f"收盤 {r['close']:g}，已跌到你的停損價 {held['stop']:g}，照原本的計畫該考慮賣出")
+            if w := warnings.get(symbol):
+                notes.append("被列為注意股，最近交易異常，風險比較高" if w["kind"] == "notice" else f"是處置股，交易所限制買賣到 {w['end']}，想賣時不一定能馬上賣掉")
+            for e in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day > ? AND day <= ?", (symbol, today.isoformat(), (today + timedelta(days=7)).isoformat())):
+                notes.append(f"{e['day']} 除{e['kind']}，當天股價會先扣掉股利，看起來下跌是正常的")
+            events += [f"{name}：{n}" for n in notes]
+            move = (series.close[-1] / series.close[-2] - 1) * 100
+            facts.append(f"{name}：收盤 {r['close']:g}，今天{'漲' if move >= 0 else '跌'} {abs(move):.1f}%，判斷「{llm.LABELS[r['verdict']]}」。{'；'.join(notes) or '沒有變化'}")
+        return facts, events
+
+    def _write_digest(self) -> None:
+        day = last_settled_day(now(), self.holidays)
+        waiting = [w["symbol"] for w in self.watchlist() if (c := self._cache.get(w["symbol"])) and c[2]["as_of"] != day.isoformat()]
+        if (now() < datetime.combine(day, clock(14, 45), TAIPEI) or waiting or INDEX not in self._cache
+                or self.store.rows("SELECT 1 FROM digests WHERE day = ?", (day.isoformat(),))):
+            return
+        facts, events = self._summary()
+        if not events or not self._due("digest", RETRY_SECONDS):  # 沒有變化時不叫 AI 寫，它會硬湊出不恰當的建議
+            return
+        # shortcut: 只取前 30 檔，避免超過模型一次能讀的長度；自選股更多時要分批
+        source = f"日期：{day} 收盤\n" + "\n".join(facts[:31])
+        try:
+            text = "".join(llm.stream(f"資料：\n{source}\n\n問題：{llm.DIGEST}{'；'.join(events)}")).strip()
+        except llm.LLMError as exc:  # AI 是選用功能，沒開只在重點頁說明，不算更新失敗
+            self.digest_error = str(exc)
+            return
+        self.digest_error = None
+        with self.store.db() as c:
+            c.execute("INSERT OR REPLACE INTO digests VALUES (?, ?, ?)", (day.isoformat(), text, json.dumps(llm.unknown_numbers(text, source))))
+
     def today(self) -> dict[str, Any]:
         scan = self.store.rows("SELECT * FROM scans ORDER BY day DESC LIMIT 1")
-        return {"scan": scan[0] if scan else None, "picks": self.store.rows("SELECT * FROM picks ORDER BY ready DESC, turnover DESC, symbol"),
+        digest = self.store.rows("SELECT * FROM digests ORDER BY day DESC LIMIT 1")
+        return {"digest": digest[0] | {"unknown": json.loads(digest[0]["unknown"])} if digest else None, "digest_error": self.digest_error,
+                "events": self._summary()[1], "as_of": self._cache[INDEX][2]["as_of"] if INDEX in self._cache else None,
+                "scan": scan[0] if scan else None, "picks": self.store.rows("SELECT * FROM picks ORDER BY ready DESC, turnover DESC, symbol"),
                 "outcomes": self.study["outcomes"]}
 
     def _update_study(self) -> None:
@@ -411,7 +458,8 @@ class Service:
             cached = self._cache.get(item["symbol"])
             rows.append(item | {"verdict": cached and cached[2]["verdict"], "as_of": cached and cached[2]["as_of"], "warning": warnings.get(item["symbol"], {}).get("kind")})
         return {"session": self.session(), "watchlist": rows, "holdings": self.holdings(), "quotes": {s: asdict(q) for s, q in self.quotes.items()},
-                "sector_job": self.sector_job, "errors": list(self.errors.values()), "version": self.version()}
+                "sector_job": self.sector_job, "errors": list(self.errors.values()), "version": self.version(),
+                "today": self.store.rows("SELECT (SELECT MAX(day) FROM scans) AS scan, (SELECT MAX(day) FROM digests) AS digest")[0]}
 
     def name_of(self, symbol: str) -> str:
         if q := self.quotes.get(symbol):
