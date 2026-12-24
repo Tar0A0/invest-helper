@@ -154,7 +154,10 @@ class Series:
             outside, misses = self.calibrate(h)
             scale = self.vol[-1] * math.sqrt(h)  # type: ignore[operator]
             low, q25, q75, high = (round(self.close[-1] * math.exp(quantile(past, p) * scale), 2) for p in (outside / 2, 0.25, 0.75, 1 - outside / 2))
+            rises, falls = [z for z in past if z > 0], [z for z in past if z < 0]
+            typical = [round((math.exp(statistics.median(side) * scale) - 1) * 100, 1) if side else None for side in (rises, falls)]
             out.append({"days": h, "low": low, "q25": q25, "q75": q75, "high": high,
+                        "rise_pct": typical[0], "fall_pct": typical[1],  # 如果漲（跌），通常漲（跌）多少
                         "up_pct": round(sum(z > 0 for z in past) / len(past) * 100),
                         "hit_pct": round((1 - sum(misses) / len(misses)) * 100) if len(misses) >= 30 else None})
         return out

@@ -115,6 +115,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertLessEqual(r["max_position_pct"] * -r["stop_pct"], 110)  # 跌到停損約賠總資金 1%
         for f in r["forecast"]:
             self.assertTrue(f["low"] < f["q25"] < f["q75"] < f["high"])
+            self.assertTrue(f["fall_pct"] < 0 < f["rise_pct"] < (f["high"] / r["close"] - 1) * 100)
         self.assertIsNone(report(Series("2330.TW", self.bars[:MIN_BARS - 1], {}, self.market))["verdict"])
         self.assertIsNone(report(Series("2330.TW", [], {}, {}))["as_of"])
         json.dumps(r, allow_nan=False)

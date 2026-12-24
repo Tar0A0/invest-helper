@@ -175,9 +175,11 @@ function renderReport() {
   const spans = { 5: "一週後", 20: "一個月後", 60: "三個月後" };
   $("outlook").replaceChildren(...r.forecast.filter((f) => spans[f.days]).map((f) =>
     el("div", {}, el("span", {}, spans[f.days]), el("b", {}, `${price(f.low)} 到 ${price(f.high)}`),
-      f.hit_pct == null ? null : el("small", {}, `過去估對 ${f.hit_pct}%`))));
+      f.rise_pct == null ? null : el("p", { class: "up" }, `如果漲，通常漲 ${f.rise_pct}%`),
+      f.fall_pct == null ? null : el("p", { class: "down" }, `如果跌，通常跌 ${Math.abs(f.fall_pct)}%`),
+      f.hit_pct == null ? null : el("small", {}, `範圍過去估對 ${f.hit_pct}%`))));
   const mid = r.forecast.find((f) => f.days === 20);
-  setText($("outlook-note"), mid ? `以上是 8 成機會落在的範圍，依過去的漲跌幅度與目前波動估算。「過去估對」是用同樣方法回頭檢查的命中率，每天有新股價就會重新校正，目標是 80%。`
+  setText($("outlook-note"), mid ? `大字是 8 成機會落在的範圍，依過去的漲跌幅度與目前波動估算。「通常」的意思是有一半的時候比這個多、一半比這個少。「過去估對」是用同樣方法回頭檢查的命中率，每天有新股價就會重新校正，目標是 80%。`
     + `過去任一個月有 ${mid.up_pct}% 的時候上漲，漲跌方向本身無法預測。` : "歷史太短，還不能估算未來區間。");
   $("checks").replaceChildren(...r.checks.map((c) => el("li", {},
     el("details", {}, el("summary", {}, el("span", { class: c.ok ? "ok" : "no" }, c.ok ? "符合" : "還沒有"),

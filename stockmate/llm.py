@@ -96,6 +96,8 @@ def facts(name: str, r: dict[str, Any], quote: dict[str, Any] | None) -> str:
     lines += [f"條件「{c['title']}」：{'符合' if c['ok'] else '不符合，要等：' + c['need']}。{c['detail']}。說明：{c['why']}" for c in r["checks"]]
     spans = {5: "一週後（5 個交易日）", 20: "一個月後（20 個交易日）", 60: "三個月後（60 個交易日）"}
     lines += [f"{spans[f['days']]}的價格區間：8 成機會落在 {f['low']} 到 {f['high']}" for f in r["forecast"] if f["days"] in spans]
+    lines += [f"{spans[f['days']]}的幅度：如果漲，通常漲 {f['rise_pct']}%；如果跌，通常跌 {abs(f['fall_pct'])}%。會漲還是會跌無法預測" for f in r["forecast"]
+              if f["days"] in spans and f["rise_pct"] is not None and f["fall_pct"] is not None]
     lines.append(f"停損價（跌到這裡就先賣掉）：{r['stop']}（離收盤 {r['stop_pct']}%），單檔最多放總資金的 {r['max_position_pct']}%")
     past, every = r["history"][r["verdict"]], r["history"]["all"]
     if past["days"]:
