@@ -44,10 +44,10 @@ def main() -> None:
                              "t": round(statistics.fmean(blocks) / (statistics.stdev(blocks) / math.sqrt(len(blocks))), 1)}
 
     tests = [b for s in series if (b := s.backtest())]
-    hits = [s.forecast_hits(HORIZON) for s in series]
+    hits = {h: [miss for s in series for miss in s.calibrate(h)[1]] for h in (5, 20, 60)}
     result = {
         "from": min(d for d in by_day), "to": max(s.bars[-1][0] for s in series), "stocks": len(series), "outcomes": summary,
-        "forecast_hit_pct": round(sum(h for h, _ in hits) / sum(t for _, t in hits) * 100),
+        "forecast_hit_pct": {h: round((1 - statistics.fmean(m)) * 100, 1) for h, m in hits.items()},
         "beat_hold": sum(b["rule"]["return_pct"] > b["hold"]["return_pct"] for b in tests),
         "rule_drawdown_pct": round(statistics.median(b["rule"]["drawdown_pct"] for b in tests)),
         "hold_drawdown_pct": round(statistics.median(b["hold"]["drawdown_pct"] for b in tests)),

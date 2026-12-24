@@ -119,6 +119,19 @@ class AnalysisTest(unittest.TestCase):
         self.assertIsNone(report(Series("2330.TW", [], {}, {}))["as_of"])
         json.dumps(r, allow_nan=False)
 
+    def test_range_calibration_learns_only_from_known_outcomes(self):
+        calm, wild = bars(900), bars(1500, seed=3)
+        price, mixed = calm[-1][4], list(calm)
+        for i, b in enumerate(wild[900:]):  # 後段波動突然忽大忽小
+            price *= math.exp((b[4] / b[1] - 1) * (4 if i // 40 % 2 else 1))
+            mixed.append((f"x{i:04}", price, price, price, price, 5_000_000))
+        full = Series("2330.TW", mixed, {}, {})
+        outside, misses = full.calibrate(5)
+        self.assertAlmostEqual(sum(misses) / len(misses), 0.2, delta=0.04)
+        self.assertNotEqual(outside, 0.2)
+        early = Series("2330.TW", mixed[:1100], {}, {}).calibrate(5)[1]
+        self.assertEqual(early, misses[: len(early)])  # 之後的股價不影響以前的預測
+
     def test_flat_price_does_not_crash(self):
         json.dumps(report(Series("2330.TW", [(b[0], 10, 10, 10, 10, 0) for b in self.bars], {}, self.market)), allow_nan=False)
 

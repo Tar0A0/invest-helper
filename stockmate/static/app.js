@@ -174,9 +174,10 @@ function renderReport() {
 
   const spans = { 5: "一週後", 20: "一個月後", 60: "三個月後" };
   $("outlook").replaceChildren(...r.forecast.filter((f) => spans[f.days]).map((f) =>
-    el("div", {}, el("span", {}, spans[f.days]), el("b", {}, `${price(f.low)} 到 ${price(f.high)}`))));
-  const { hits, total } = r.forecast_check, mid = r.forecast.find((f) => f.days === 20);
-  setText($("outlook-note"), mid ? `以上是 8 成機會落在的範圍，依過去的漲跌幅度與目前波動估算。${total ? `用同樣方法回頭檢查 ${total} 次，有 ${Math.round(hits / total * 100)}% 落在一個月的範圍內。` : ""}`
+    el("div", {}, el("span", {}, spans[f.days]), el("b", {}, `${price(f.low)} 到 ${price(f.high)}`),
+      f.hit_pct == null ? null : el("small", {}, `過去估對 ${f.hit_pct}%`))));
+  const mid = r.forecast.find((f) => f.days === 20);
+  setText($("outlook-note"), mid ? `以上是 8 成機會落在的範圍，依過去的漲跌幅度與目前波動估算。「過去估對」是用同樣方法回頭檢查的命中率，每天有新股價就會重新校正，目標是 80%。`
     + `過去任一個月有 ${mid.up_pct}% 的時候上漲，漲跌方向本身無法預測。` : "歷史太短，還不能估算未來區間。");
   $("checks").replaceChildren(...r.checks.map((c) => el("li", {},
     el("details", {}, el("summary", {}, el("span", { class: c.ok ? "ok" : "no" }, c.ok ? "符合" : "還沒有"),
@@ -365,7 +366,9 @@ async function loadProof() {
       el("tbody", {}, ...["enter", "wait", "avoid", "all"].map((k) => { const o = s.outcomes[k]; return el("tr", {},
         el("td", {}, VERDICT[k] || "任何一天買進"), el("td", { class: "n" }, signed(o.mean_pct, "%")), el("td", { class: "n" }, `${o.up_pct}%`),
         el("td", { class: "n" }, o.excess_pct == null ? "" : signed(o.excess_pct, " 個百分點"))); }))));
-    setText($("study-note"), `${s.stocks} 檔股票，${s.from} 到 ${s.to}，含息。未來區間說「8 成機會」時，實際有 ${s.forecast_hit_pct}% 落在範圍內。最大跌幅的中位數，照規則是 ${s.rule_drawdown_pct}%，一直抱著是 ${s.hold_drawdown_pct}%。這些都是現在仍在交易的股票，沒有算進已下市的，所以報酬偏樂觀。`);
+    setText($("study-note"), `${s.stocks} 檔股票，${s.from} 到 ${s.to}，含息。最大跌幅的中位數，照規則是 ${s.rule_drawdown_pct}%，一直抱著是 ${s.hold_drawdown_pct}%。這些都是現在仍在交易的股票，沒有算進已下市的，所以報酬偏樂觀。`);
+    $("hits").replaceChildren(...[["5", "一週後"], ["20", "一個月後"], ["60", "三個月後"]].map(([h, t]) =>
+      el("div", {}, el("span", {}, t), el("b", {}, `${s.forecast_hit_pct[h]}%`))));
     setText($("bt-h"), `${name}：照規則進出和一直抱著`);
     if (!b) { setText($("bt-text"), "歷史太短，無法回測。"); return; }
     setText($("bt-text"), `${b.from} 到 ${b.to}，照規則買進 ${b.trades} 次，報酬 ${signed(b.rule.return_pct, "%")}，中途最多跌 ${b.rule.drawdown_pct}%；一直抱著報酬 ${signed(b.hold.return_pct, "%")}，中途最多跌 ${b.hold.drawdown_pct}%。已算股利、手續費與證交稅。`);

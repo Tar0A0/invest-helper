@@ -17,6 +17,8 @@ ENTER, WAIT, AVOID = "enter", "wait", "avoid"
 MIN_BARS = 141  # 半年線加上 20 天前的半年線
 HORIZONS = (1, 5, 10, 20, 40, 60)
 LOOKBACK = 1250  # 未來區間參考最近約 5 年
+OUTSIDE = 0.2  # 目標：8 成落在區間內，2 成落在區間外
+LEARNING_RATE = 0.05  # 只用 2022 年以前的資料挑選，之後的年份拿來驗證
 BUY_FEE = 0.0004  # 手續費 0.1425% 打 2.8 折
 MIN_TURNOVER = 30_000_000
 
@@ -118,29 +120,44 @@ class Series:
         return [math.log(self.close[i + h] / self.close[i]) / (v * math.sqrt(h)) if (v := self.vol[i]) else None
                 for i in range(len(self.close) - h)]
 
+    def calibrate(self, h: int) -> tuple[float, list[bool]]:
+        """站在過去每個時點預測一次，等結果出來再修正：太常落在區間外就放寬，太少就收窄。
+
+        回傳（目前該用的落空機率, 每次預測是否落空）。每一步都只用當時已經知道的結果。
+        """
+        moves, outside = self.standardized_moves(h), OUTSIDE
+        pending: list[tuple[int, bool]] = []
+        misses: list[bool] = []
+
+        def learn(today: int) -> None:
+            nonlocal outside
+            while pending and pending[0][0] + h <= today:
+                outside = min(0.4, max(0.02, outside + LEARNING_RATE * (OUTSIDE - pending.pop(0)[1])))
+
+        for i in range(500, len(moves), max(5, h // 2)):
+            learn(i)
+            past = sorted(z for z in moves[max(0, i - h - LOOKBACK) : i - h] if z is not None)
+            if moves[i] is not None and len(past) >= 120:
+                missed = not quantile(past, outside / 2) <= moves[i] <= quantile(past, 1 - outside / 2)
+                pending.append((i, missed))
+                misses.append(missed)
+        learn(len(self.close) - 1)
+        return outside, misses
+
     def forecast(self) -> list[dict[str, float]]:
-        """未來 h 個交易日的價格區間：過去的漲跌分布，按目前波動放大或縮小。"""
+        """未來 h 個交易日的價格區間：過去的漲跌分布，按目前波動放大或縮小，再依過去命中率校正。"""
         out = []
         for h in HORIZONS:
             past = sorted(z for z in self.standardized_moves(h)[-LOOKBACK:] if z is not None)
             if len(past) < 120:
                 return []
+            outside, misses = self.calibrate(h)
             scale = self.vol[-1] * math.sqrt(h)  # type: ignore[operator]
-            low, q25, q75, high = (round(self.close[-1] * math.exp(quantile(past, p) * scale), 2) for p in (0.1, 0.25, 0.75, 0.9))
+            low, q25, q75, high = (round(self.close[-1] * math.exp(quantile(past, p) * scale), 2) for p in (outside / 2, 0.25, 0.75, 1 - outside / 2))
             out.append({"days": h, "low": low, "q25": q25, "q75": q75, "high": high,
-                        "up_pct": round(sum(z > 0 for z in past) / len(past) * 100)})
+                        "up_pct": round(sum(z > 0 for z in past) / len(past) * 100),
+                        "hit_pct": round((1 - sum(misses) / len(misses)) * 100) if len(misses) >= 30 else None})
         return out
-
-    def forecast_hits(self, h: int = 20) -> tuple[int, int]:
-        """站在過去每個時點預測一次，實際落在 80% 區間的（次數, 總次數）。"""
-        moves = self.standardized_moves(h)
-        hits = total = 0
-        for i in range(500, len(moves), h // 2):
-            past = sorted(z for z in moves[max(0, i - h - LOOKBACK) : i - h] if z is not None)
-            if moves[i] is not None and len(past) >= 120:
-                total += 1
-                hits += quantile(past, 0.1) <= moves[i] <= quantile(past, 0.9)
-        return hits, total
 
     # ------------------------------------------------------------ 歷史檢驗
 
@@ -239,13 +256,11 @@ def report(s: Series) -> dict[str, Any]:
     ranges = [max(b[2], p[4]) - min(b[3], p[4]) for p, b in zip(s.bars[-15:-1], s.bars[-14:])]
     stop = round_down_to_tick(s.symbol, max(c - 2 * statistics.fmean(ranges), c * 0.8))
     risk_pct = (c - stop) / c * 100
-    hits, total = s.forecast_hits()
     return base | {
         "verdict": s.verdicts[i], "checks": items,
         "since": next((s.bars[k + 1][0] for k in range(i, MIN_BARS - 2, -1) if s.verdicts[k] != s.verdicts[i]), s.bars[MIN_BARS - 1][0]),
         "close": c, "stop": stop, "stop_pct": round(-risk_pct, 1),
         "max_position_pct": min(20, round(100 / risk_pct)) if risk_pct > 0 else 20,  # 跌到停損時，最多賠總資金 1%
         "forecast": s.forecast(),
-        "forecast_check": {"hits": hits, "total": total},
         "history": summarize_outcomes(s.outcomes()),
     }

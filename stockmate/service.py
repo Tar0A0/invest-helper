@@ -213,8 +213,7 @@ class Service:
 
     def backtest(self, symbol: str) -> dict[str, Any]:
         series, result = self.analysis(check_symbol(symbol))
-        return {"name": self.name_of(symbol), "backtest": series.backtest(), "history": result.get("history"),
-                "forecast_check": result.get("forecast_check"), "study": STUDY}
+        return {"name": self.name_of(symbol), "backtest": series.backtest(), "study": STUDY}
 
     def search(self, text: str) -> list[dict[str, str]]:
         text = text.strip().upper()
