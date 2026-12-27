@@ -187,7 +187,7 @@ function moveStep(s, step) {
       h("p", {}, `最近 20 天，漲 ${past.up_days20} 天、跌 ${past.down_days20} 天`)) : null,
     h("ul", { class: "notes" }, past.vs_market20 == null ? null : h("li", {}, `最近一個月${Math.abs(past.vs_market20) < 0.05 ? "和整個股市差不多" : `比整個股市${past.vs_market20 > 0 ? "高" : "低"} ${num(Math.abs(past.vs_market20), 1)}%`}`),
       past.worst_drop_pct == null ? null : h("li", {}, `最慘從最高點跌過 ${num(past.worst_drop_pct, 0)}%`)),
-    s.bars?.length > 1 ? [h("h3", {}, "K 線圖"), h("p", { class: "quiet" }, "一根是一天。長方形是開盤到收盤，細線是最高和最低。"), candles(s.name, s.bars, estimates)] : null,
+    s.bars?.length > 1 ? [h("h3", {}, "K 線圖"), h("p", { class: "quiet" }, "一根是一天。長方形是開盤（第一筆）到收盤（最後一筆）的價錢，細線是最高和最低。20 天平均價在 60 天平均價下面，代表最近走勢偏弱。"), candles(s.name, s.bars, estimates)] : null,
     more(step));
 }
 
@@ -209,7 +209,7 @@ function decideStep(s, step, symbol, go) {
     s.learning_only && h("div", { class: "infobox" }, icon("practice"), h("div", {}, h("b", {}, "先用假錢練習"), h("p", {}, "這套挑股票的方法，過去 10 年沒有贏過只買 0050。"))),
     s.stop || s.suggest || s.max_position_pct ? h("dl", { class: "facts" },
       s.suggest && h("div", {}, h("dt", {}, "買多少"), h("dd", {}, h("b", {}, `${num(s.suggest.shares, 0)} 股`), h("small", {}, `大約 ${yuan(s.suggest.cost)}。${s.suggest.text}`))),
-      s.max_position_pct && h("div", {}, h("dt", {}, "最多放多少錢"), h("dd", {}, h("b", {}, `總金額的 ${share(s.max_position_pct)}`), h("small", {}, "跌到停損價賣掉，只賠總金額 1% 左右"))),
+      s.max_position_pct && h("div", {}, h("dt", {}, "最多放多少錢"), h("dd", {}, h("b", {}, `總金額的 ${share(s.max_position_pct)}`), h("small", {}, "總金額是你準備放在股市的錢。跌到停損價賣掉，只賠總金額 1% 左右"))),
       s.stop && h("div", {}, h("dt", {}, "什麼時候賣"), h("dd", {}, h("b", {}, `跌到 ${yuan(s.stop, 2)}`), h("small", {}, `停損價，比現在低 ${share(Math.abs(s.stop_pct))}。讓小賠不要變大賠`)))) : null,
     facts(step),
     checks.length ? [h("h3", {}, `${checks.length} 個條件，達到 ${met} 個`), h("ul", { class: "checks" }, checks.map((c) => h("li", { class: c.ok ? "ok" : "no" },

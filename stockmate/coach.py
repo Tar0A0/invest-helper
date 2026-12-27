@@ -279,8 +279,9 @@ def _price(d: dict) -> dict:
     head = f"股價是一年獲利的 {v[0]:.0f} 倍，" + ("不算貴" if v[0] <= 20 else "偏貴")
     if d["per_rank"] is not None:
         share, years = d["per_rank"]
-        facts.insert(1, fact("和自己的過去比", f"比過去 {share:.0f}% 的日子貴", f"把過去 {years} 年每天的本益比排在一起比。", "bad" if share >= 70 else "good" if share <= 30 else "plain"))
-        head = f"和自己過去 {years} 年比，" + ("現在偏貴" if share >= 70 else "現在偏便宜" if share <= 30 else "現在不貴也不便宜")
+        level = "偏貴" if share >= 70 else "偏便宜" if share <= 30 else "不貴也不便宜"
+        facts.insert(1, fact("和自己的過去比", level, f"過去 {years} 年裡，有 {share:.0f}% 的日子，倍數比現在低。", "bad" if share >= 70 else "good" if share <= 30 else "plain"))
+        head = f"和自己過去 {years} 年比，現在{level}" + (f"，但股價是一年獲利的 {v[0]:.0f} 倍，還是要小心" if v[0] > 20 and share < 70 else "")
     if v[2] is not None and d["yearly"] is None:  # 第 2 步已經用實際發的現金算過，兩種算法數字不同會看不懂
         facts.append(fact("殖利率", f"{v[2]:.1f}%", f"照最近一年發的現金股利，每 100 元股票一年約拿到 {v[2]:.1f} 元。"))
     return step("price", "貴不貴", head, facts, "貴不代表會跌，便宜也不代表會漲。公司的獲利變了，倍數也會跟著變。")
@@ -325,7 +326,7 @@ def _decide(d: dict) -> dict:
         h = d["held"]
         facts.append(fact("你用真錢買的", f"一股 {money(h['price'])} 元", h["rights"] or (f"跌到 {money(h['stop'])} 元就照計畫賣，還沒跌到就先不用動。" if h["stop"] else "")))
     if plan and plan["ready"] and plan["single_stock_max"]:
-        facts.append(fact("照你的計畫", f"一家公司最多 {plan['single_stock_max']:,} 元", "這是上限，不是一定要買。先買 ETF，最後才考慮單一公司的股票。"))
+        facts.append(fact("照你的計畫", f"一家公司最多 {plan['single_stock_max']:,} 元", "這是你準備放在股市的錢的一成。和「最多放多少錢」比，照比較少的那個。先買 ETF，最後才考慮單一公司的股票。"))
     if d["warning"]:
         return step("decide", title, "先不要買，交易所正在警告這檔股票", facts, "它最近的買賣不太正常，或是買賣受到限制。新手等警告結束，看清楚原因再說。")
     if d["verdict"] is None:

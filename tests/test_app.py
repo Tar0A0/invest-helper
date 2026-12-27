@@ -925,6 +925,7 @@ class CoachTest(AppCase):
         self.assertIn("唯一跌的是丙，", text)
         self.assertNotIn("甲", text)
         self.assertIn("漲最多的是乙、甲，", facts(("甲", 9.98), ("乙", 9.96), ("丙", 1)).replace("甲、乙", "乙、甲"))  # 都漲停，畫面上的數字一樣
+        self.assertIn("共 2 檔：0 檔漲、0 檔跌、2 檔沒變", facts(("甲", 0.03), ("乙", -0.04)))  # 寫出來是「沒有漲跌」，就不能算漲
         self.assertNotIn("最多", facts(("甲", 0.0)))
         self.assertIn("沒有要處理的事", facts())
 

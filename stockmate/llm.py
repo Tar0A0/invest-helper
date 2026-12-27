@@ -290,7 +290,7 @@ def digest_facts(today: dict[str, Any]) -> str:
     # 沒有變化的股票只給漲跌：多給估計，模型就會自己湊出買賣建議
     lines = [f"日期：{today['day']} 收盤", *market_lines(today)]
     if moves := sorted((r for r in today["mine"] if r["pct"] is not None), key=lambda r: r["pct"]):
-        up, down = [r for r in moves if r["pct"] > 0], [r for r in moves if r["pct"] < 0]
+        up, down = [r for r in moves if round(r["pct"], 1) > 0], [r for r in moves if round(r["pct"], 1) < 0]  # 和 rise 一樣看一位小數
         lines.append(f"你的股票共 {len(moves)} 檔：{len(up)} 檔漲、{len(down)} 檔跌、{len(moves) - len(up) - len(down)} 檔沒變")
         for word, side, top in (("漲", up, up[-1:]), ("跌", down, down[:1])):  # 名次由程式排，模型自己排會寫出兩個「漲最多」
             if top:

@@ -149,11 +149,10 @@ async function fillProof(box) {
   const live = Object.entries(d.record || {}).filter(([, x]) => x?.checked);
   fill(box,
     r?.curve?.length > 1 ? h("section", {}, h("h2", {}, "如果過去 10 年照著做"),
-      h("p", { class: "lead" }, r.rules && r.etf ? `只買 0050 ${earned(r.etf.return_pct)}，只照規則買賣個股${earned(r.rules.return_pct)}。` : null),
+      h("p", { class: "lead" }, r.rules && r.etf ? `只買 0050 ${earned(r.etf.return_pct)}，但中間曾經跌掉 ${num(Math.abs(r.etf.drawdown_pct), 0)}%。過去這樣，不代表以後也會這樣。` : null),
       h("ul", { class: "drops" }, [["etf", "只買 0050", r.etf], ["demo", "AI 示範帳戶", r.demo], ["rules", "照規則買個股", r.rules]].filter(([, , x]) => x).map(([key, name, x]) => h("li", {}, h("span", {}, h("i", { class: `key ${key}` }), name), h("b", {}, earned(x.return_pct)), h("small", {}, `中間最慘跌 ${num(Math.abs(x.drawdown_pct), 0)}%`)))),
       lines("過去 10 年三種做法賺賠幾 %", r.curve, REPLAY, false),
-      why("怎麼測的", h("p", {}, `從 ${r.from.slice(0, 4)} 年到 ${r.to.slice(0, 4)} 年，用當時就能知道的資料一天一天重做，手續費和稅都算，錢全部放在股市。${r.stocks_used ? "AI 示範帳戶會買少量個股。" : "照規則挑個股的方法不夠可靠，所以 AI 示範帳戶只買 ETF。"}`)),
-      h("p", { class: "quiet" }, "過去這樣，不代表以後也會這樣。")) : null,
+      why("怎麼測的", h("p", {}, `從 ${r.from.slice(0, 4)} 年到 ${r.to.slice(0, 4)} 年，用當時就能知道的資料一天一天重做，手續費和稅都算，錢全部放在股市。${r.stocks_used ? "AI 示範帳戶會買少量個股。" : "照規則挑個股的方法不夠可靠，所以 AI 示範帳戶只買 ETF。"}`))) : null,
     h("div", { class: "row even" }, h("section", {}, h("h2", {}, "股伴猜漲跌準不準"),
       h("p", { class: "lead" }, passed === 0 ? "不夠準，所以都寫「僅供參考」。" : passed === Object.keys(tests).length ? "測試時比簡單猜法準一點，但還是常常猜錯。" : `${Object.entries(tests).filter(([, t]) => t.passed).map(([k]) => HORIZONS[k]).join("、")}的估計比簡單猜法準一點，其他的只能參考。`),
       accuracyTable(tests), why("怎麼測的", h("p", {}, "拿每一年以前的資料來猜那一年，再和真的結果比。旁邊放兩種不用動腦的猜法：每次都猜漲、每次都猜 0%。")),

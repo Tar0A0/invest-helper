@@ -53,7 +53,7 @@ function accountView(me) {
 function waitingView(orders, reload) {
   const waiting = orders.filter((o) => o.status === "waiting"), missed = orders.filter((o) => o.status === "expired").slice(0, 3);
   return h("section", { class: "waiting" }, h("h2", {}, "等著成交"),
-    waiting.length ? h("ul", { class: "slips" }, waiting.map((o) => h("li", {}, h("p", {}, h("b", {}, sentence(o))), h("p", { class: "quiet" }, icon("clock"), `${when(o.day)}試著成交，沒成交就取消`),
+    waiting.length ? h("ul", { class: "slips" }, waiting.map((o) => h("li", {}, h("p", {}, h("b", {}, sentence(o))), h("p", { class: "quiet" }, icon("clock"), `單子排好了${o.side === "buy" ? "，還沒扣錢" : ""}。${when(o.day)}開盤後自動試著${o.side === "buy" ? "買" : "賣"}，沒成交就取消`),
       action("取消這張單", async () => { const r = await api("/api/order/cancel", { id: o.id }); await reload(); return r.text || "取消了"; }, { kind: "quiet small", busy: "取消中…" }))))
       : h("p", { class: "empty" }, "目前沒有。"),
     missed.length ? why(`沒有成交的 ${missed.length} 張單`, h("ul", { class: "slips" }, missed.map((o) => h("li", {}, h("p", {}, h("b", {}, sentence(o))), h("p", {}, `${when(o.day)}：${o.reason || "當天的價格沒有到你定的價錢，所以自動取消，假錢沒有少。"}`))))) : null);
