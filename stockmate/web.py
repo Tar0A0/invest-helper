@@ -37,6 +37,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
         "/api/stock": lambda q: service.stock(q.get("symbol")),
         "/api/search": lambda q: service.search(q.get("q")),
         "/api/lessons": lambda q: service.lessons(),
+        "/api/scam": lambda q: service.scam(),
         "/api/plan": lambda q: service.plan(),
         "/api/practice": lambda q: service.practice_view(),
         "/api/sectors": lambda q: service.sectors(),

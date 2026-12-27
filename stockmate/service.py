@@ -841,6 +841,14 @@ class Service:
         text = json.dumps(self._lessons(), ensure_ascii=False)
         return {"lessons": json.loads(re.sub(r"\{\{(\w+)\}\}", lambda m: values[m[1]], text))}
 
+    def scam(self) -> dict[str, Any]:
+        """假群組演練的劇本，和老師要報的股票：最近被公告「6 天漲太多」、成交最多的那一檔。沒有就是 None。"""
+        rows = self.store.rows("""SELECT w.symbol, w.start AS day, w.text FROM warnings AS w JOIN daily AS d ON d.symbol = w.symbol AND d.day = (SELECT MAX(day) FROM daily)
+                                  WHERE w.kind = 'notice' ORDER BY w.start DESC, d.turnover DESC""")
+        stock = next(({"symbol": r["symbol"], "name": self.name_of(r["symbol"]), "day": r["day"], "up_pct": float(m[1]), "market": "櫃買中心" if r["symbol"].endswith(".TWO") else "證交所"}
+                      for r in rows if kind_of(r["symbol"]) == "stock" and (m := re.search(r"最近六個營業日[^。跌]{0,20}漲幅達([\d.]+)[%％]", r["text"]))), None)
+        return {"script": json.loads((PACKAGE / "scam.json").read_text(encoding="utf-8")), "stock": stock}
+
     def save_lesson(self, lesson_id: Any, score: Any) -> None:
         if not isinstance(lesson_id, str) or lesson_id not in {x["id"] for x in self._lessons()} or isinstance(score, bool) or not isinstance(score, int) or not 0 <= score <= 3:
             raise ValueError("這一課的成績沒有存成功，請再試一次。")

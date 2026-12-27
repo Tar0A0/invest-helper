@@ -597,6 +597,17 @@ class AlertTest(AppCase):
         add(("2330.TW", "2026-12-24"))  # 上市的先公布
         self.assertEqual(set(self.service.warnings()), {"2330.TW", "5483.TWO"})
 
+    def test_scam_group_uses_a_stock_from_the_real_list(self):
+        self.tick("2026-12-23T23:00")
+        self.assertIsNone(self.service.scam()["stock"])
+        tpex, twse = "最近六個營業日(含當日)累積之最後成交價漲幅達59.32%(第一款)", "最近六個營業日累積收盤價漲幅達35.55%﹝第一款﹞。"
+        day = "2026-12-23"
+        self.service.store.save_rows("warnings", [("2330.TW", "notice", day, day, "最近六個營業日累積收盤價跌幅達35.43%﹝第一款﹞。"), ("0050.TW", "notice", day, day, twse),
+                                                  ("2412.TW", "notice", day, day, twse), ("2412.TW", "punish", day, "2026-12-30", "處置")])
+        self.assertEqual(self.service.scam()["stock"], {"symbol": "2412.TW", "name": self.service.name_of("2412.TW"), "day": day, "up_pct": 35.55, "market": "證交所"})
+        self.service.store.save_rows("warnings", [("2412.TW", "notice", day, day, tpex)])
+        self.assertEqual(self.service.scam()["stock"]["up_pct"], 59.32)
+
     def test_changes_are_sent_in_one_notice_per_day(self):
         self.evening()
         self.sent.clear()
@@ -1101,7 +1112,7 @@ class WebTest(AppCase):
     def test_every_page_has_its_data(self):
         port = self.serve()
         self.assertEqual({len(w["spark"]) for w in self.service.live()["watchlist"]}, {0})
-        for path in ("live", "today", "lessons", "plan", "practice", "sectors", "proof", "search?q=0050"):  # 資料庫還是空的
+        for path in ("live", "today", "lessons", "scam", "plan", "practice", "sectors", "proof", "search?q=0050"):  # 資料庫還是空的
             status, text = self.call(port, "GET", f"/api/{path}")
             self.assertEqual(status, 200, (path, text))
         today = json.loads(self.call(port, "GET", "/api/today")[1])

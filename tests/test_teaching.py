@@ -128,5 +128,36 @@ class LessonsTest(unittest.TestCase):
         self.assertNotRegex(text, "[!！]")
 
 
+class ScamTest(unittest.TestCase):
+    def test_every_path_ends_and_money_adds_up(self):
+        script = json.loads((Path(__file__).parents[1] / "stockmate" / "scam.json").read_text(encoding="utf-8"))
+        scenes, seen, ends = script["scenes"], set(), set()
+
+        def walk(at, hand, day, path):
+            self.assertNotIn(at, path)  # 不會繞圈
+            scene = scenes[at]
+            seen.add(at)
+            hand += scene.get("back", 0)
+            self.assertGreaterEqual(scene["day"], day)
+            self.assertTrue(any(c.get("end") in ("left", "called") and not c.get("pay") for c in scene["choices"]), at)  # 每一步都能不付錢就走
+            for c in scene["choices"]:
+                left = hand - c.get("pay", 0)
+                self.assertGreaterEqual(left, 0)
+                self.assertNotEqual("go" in c, "end" in c)
+                if "go" in c:
+                    walk(c["go"], left, scene["day"], [*path, at])
+                else:
+                    ends.add((c["end"], left))
+
+        walk(script["start"], script["cash"], 1, [])
+        self.assertEqual(seen, set(scenes))
+        self.assertEqual({left for end, left in ends if end == "left"}, {script["cash"]})  # 付錢之前離開，一毛都沒少
+        self.assertEqual({left for end, left in ends if end == "kicked"}, {2000})
+        lines = [x for s in scenes.values() for x in s["lines"]]
+        self.assertTrue(all(x.get("trap") for x in lines if "who" in x))  # 詐騙集團說的每一句都要解釋
+        self.assertLessEqual({x["who"] for x in lines if "who" in x}, set(script["who"]))
+        self.assertNotRegex(json.dumps(script, ensure_ascii=False), "[!！]")
+
+
 if __name__ == "__main__":
     unittest.main()

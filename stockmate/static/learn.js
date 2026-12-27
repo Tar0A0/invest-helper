@@ -1,24 +1,27 @@
 // 學習：一次一張卡片，接著 3 題小測驗，最後去練習
 import { api, h, memo, messageLine, phrases, run } from "./ui.js";
 import { LESSON_ICON, icon, lessonArt, lessonCover } from "./icons.js";
+import * as scam from "./scam.js";
 
 const progress = (id) => memo.get(`lesson:${id}`) || { at: 0, right: [] };
 
 export async function open(id) {
-  const { lessons } = await api("/api/lessons");
+  if (id === "scam-group") return scam.open();
+  const [{ lessons }, { script }] = await Promise.all([api("/api/lessons"), api("/api/scam")]);
   const lesson = lessons.find((l) => l.id === id);
-  return lesson ? lessonPage(lesson, lessons) : { node: listPage(lessons) };
+  return lesson ? lessonPage(lesson, lessons) : { node: listPage(lessons, script.stat) };
 }
 
 // ------------------------------------------------------------ 課程列表
 
-function listPage(lessons) {
+function listPage(lessons, stat) {
   const done = lessons.filter((l) => l.score != null).length;
   const next = lessons.find((l) => l.score == null), started = next && progress(next.id).at > 0;
   return h("div", { class: "page learn" },
     next ? h("section", { class: "hero" }, h("div", { class: "say-it" }, h("p", { class: "date" }, `第 ${lessons.indexOf(next) + 1} 課，${next.minutes} 分鐘`),
       h("h1", { tabindex: "-1", "data-short": "學習" }, next.title), h("p", {}, next.goal), h("a", { class: "button", href: `#learn/${next.id}` }, started ? "接著上次的地方" : "開始上課")), h("div", { class: "frame" }, lessonCover(next.id)))
       : h("section", { class: "hero" }, h("div", { class: "say-it" }, h("h1", { tabindex: "-1", "data-short": "學習" }, "8 課都學完了"), h("p", {}, "想複習，點任何一課再上一次。"))),
+    scam.invite(stat),
     h("div", { class: "heading" }, h("h2", {}, "全部 8 課"), h("p", { class: "quiet" }, `學完 ${done} 課`)),
     h("div", { class: "bar", "aria-hidden": "true" }, lessons.map((l) => h("i", { class: l.score != null ? "past" : l === next ? "now" : "" }))),
     h("ol", { class: "lessons" }, lessons.map((l, i) => h("li", {}, h("a", { href: `#learn/${l.id}`, class: l.score != null ? "done" : l === next ? "now" : "" },
