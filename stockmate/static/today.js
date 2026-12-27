@@ -29,7 +29,7 @@ export async function open(_, getLive) {
     const nodes = {
       hero: parts.hero(taipeiDay(), data.task, path),
       market: parts.market(saved, index(live, data)),
-      scan: parts.scan(data.day, data.scan || [], data.finds || [], data.log || [], (live?.watchlist || []).map((w) => w.symbol), live?.work),
+      scan: parts.scan(data.day, data.scan || [], data.finds || [], data.log || [], (data.mine || []).map((r) => r.symbol), live?.work),
       mine: parts.mine(withQuotes(data.mine, live), scale(data.mine), trust, dayName(saved?.day), Boolean(live?.watchlist?.length)),
       extremes: parts.extremes(rows.slice(0, all ? 5 : 3), scale([...(data.top || []), ...(data.bottom || [])]), trust, data.analysed),
       events: parts.events(data.events),
@@ -124,8 +124,8 @@ function scanView(day, scan, finds, log, own, work) {
   return h("section", { class: "panel scan" },
     h("div", { class: "seen" }, h("h2", {}, "股伴自動找到的事"),
       h("p", {}, `看完 ${when(day)}成交最多的股票和你的股票，一共 `, h("b", {}, num(scan.length, 0)), " 檔。其中 ", h("b", {}, num(special.size, 0)), " 檔有特別的事。"),
-      field, h("p", { class: "quiet" }, "一點是一檔股票，紅的漲、綠的跌。"),
-      working, log.length ? why(`它自己做完 ${log.length} 步，看每一步的時間`, h("ol", { class: "log" }, log.map((x) => h("li", {}, h("time", {}, time(x.at)), h("span", {}, x.text), h("span", {}, x.note.replace(/\d+/, (n) => num(n, 0)))))),
+      field, h("p", { class: "quiet" }, "一點是一檔股票，紅的漲、綠的跌、灰的沒變。"),
+      working, log.length ? why(`它自己做完 ${log.length} 步，看每一步的時間`, h("ol", { class: "log" }, log.map((x) => h("li", {}, h("time", {}, time(x.at)), h("span", {}, x.text), h("span", {}, x.note.replace(/\d+/, (n) => num(Number(n), 0)))))),
         h("p", { class: "quiet" }, "沒有人按按鈕。電腦沒開的日子，下次打開股伴時會補做，所以時間可能比較晚。股價和買賣資料來自證交所、櫃買中心和 Yahoo。")) : null),
     h("div", {}, list, h("p", { class: "quiet" }, "只列已經發生的事，不是猜漲跌，也不是買進清單。")));
 }

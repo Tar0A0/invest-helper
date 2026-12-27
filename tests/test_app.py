@@ -251,16 +251,20 @@ class ScheduleTest(AppCase):
         self.now = moment("2026-12-23T15:00")
         d, o, h, low, c, v = self.market.bars["1105.TW"][k := DAYS.index("2026-12-23")]
         self.market.bars["1105.TW"][k] = (d, o, h, low, c, v * 4)
-        self.service.store.save_rows("warnings", [("1106.TW", "punish", "2026-12-23", "2026-12-29", "")])
+        self.service.store.save_rows("warnings", [("1106.TW", "punish", "2026-12-23", "2026-12-29", ""), ("1159.TW", "notice", "2026-12-23", "2026-12-23", "")])
         self.market.night = False
         self.tick()
         today = self.service.today()
         finds = {f["key"]: f for f in today["finds"]}
         self.assertEqual((len(today["scan"]), [r["symbol"] for r in finds["volume"]["rows"]], finds["volume"]["rows"][0]["text"]), (today["analysed"], ["1105.TW"], "平常的 4.0 倍"))
-        self.assertEqual((finds["warned"]["symbols"], finds["warned"]["rows"][0]["text"]), (["1106.TW"], "處置股票"))
+        self.assertEqual((finds["warned"]["symbols"], finds["warned"]["rows"][0]["text"]), (["1106.TW", "1159.TW"], "處置股票"))
         self.assertEqual((finds["buying"]["count"], finds["selling"]["count"]), (None, None))  # 法人資料晚上才公布
         self.assertEqual([x["text"] for x in today["log"]], ["抓下整個股市的收盤行情", "分析成交最多的股票"])
 
+        self.service._finish("chips", "2026-12-23")  # 抓到了但還沒重算完，不能說「這一天沒有」
+        self.assertIsNone({f["key"]: f["count"] for f in self.service.today()["finds"]}["buying"])
+        with self.service.store.db() as conn:
+            conn.execute("DELETE FROM jobs WHERE name = 'chips' AND day = '2026-12-23'")
         self.market.night = True
         with patch.object(llm, "stream", side_effect=lambda _: iter(["今天"])):
             self.tick("2026-12-23T21:30")
