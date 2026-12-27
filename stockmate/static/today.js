@@ -59,9 +59,9 @@ const withQuotes = (rows, live) => (rows || []).map((r) => { const q = live?.quo
 
 // ------------------------------------------------------------ 今天要做的一件事
 
-function picture(href = "") {
+function picture(href, path) {
   const [, page, id] = /^#(\w+)\/?([^/]*)/.exec(href || "") || [];
-  return (page === "learn" && lessonCover(id)) || art({ plan: "plan", practice: "bill", look: "lens", learn: "steps" }[page] || "rest");
+  return (page === "learn" && lessonCover(id)) || art({ plan: path?.steps[0].done === false ? "plan" : "basket", practice: "bill", look: "lens", learn: "steps" }[page] || "rest");
 }
 
 function heroView(day, task, path, close) {
@@ -73,7 +73,7 @@ function heroView(day, task, path, close) {
       task?.why && h("p", {}, task.why),
       task?.href && h("a", { class: "button", href: task.href }, task.label),
       path && track(path.steps)),
-    h("div", { class: "frame" }, picture(task?.href)));
+    h("div", { class: "frame" }, picture(task?.href, path)));
 }
 
 // ------------------------------------------------------------ 整個股市

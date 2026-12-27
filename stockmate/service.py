@@ -151,7 +151,7 @@ class Service:
 
     def _daily(self) -> None:
         self._run(("自選股的股價", self._update_own), ("收盤行情", self._market_prices), ("練習帳戶", self._settle), ("漲跌分析", self._close),
-                  ("法人與融資", self._market_files), ("晚上的分析", self._night), ("示範帳戶", self._decide), ("變化通知", self._notify_changes))
+                  ("法人與融資", self._market_files), ("晚上的分析", self._night), ("新模型的分析", self._remodel), ("示範帳戶", self._decide), ("變化通知", self._notify_changes))
 
     def _other(self) -> None:
         self._run(("舊版的資料", self._retry_import), ("公司名單", self._update_companies), ("注意股票名單", self._update_warnings), ("除權息日期", self._update_exdates), ("月營收", self._update_revenue),
@@ -586,6 +586,17 @@ class Service:
             return False
         fresh = self._analyse_many([s for s, r in self.rows.items() if r["day"] == day], day, "night")
         self._finish("night", day, f"{len(fresh)} 檔")
+        return None
+
+    def _remodel(self) -> bool | None:
+        """每週檢驗或程式改版換了模型：存著的分析重算，「今天」和「看股票」的估計才會一樣。"""
+        mark, day = hashlib.md5(json.dumps(self.study["model"]).encode()).hexdigest(), self.settled()
+        if self.setting("model") == mark:
+            return None
+        if not self.done("close", day):
+            return False
+        self._analyse_many(list(self.rows), day, "night" if self.done("night", day) else "close")
+        self.save_setting("model", mark)
         return None
 
     def _evening(self, day: str) -> bool:

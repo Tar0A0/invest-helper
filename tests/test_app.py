@@ -411,6 +411,21 @@ class ScheduleTest(AppCase):
             self.assertEqual(self.service.study["model"] == old["model"], kept)
             self.assertAlmostEqual(error_ratio(self.service.study) / error_ratio(old), 1 if kept else 0.9)
 
+    def test_new_model_recalculates_saved_analyses(self):
+        self.tick("2026-12-24T21:30")
+        new = json.loads(json.dumps(self.service.study))
+        for h in new["model"]:
+            new["model"][h]["intercept"] += 0.5
+        self.service.study = new
+        est = lambda r: [e["est_pct"] for e in r["forecast"]]
+        fresh = est(self.service.analyse(self.service.series("2330.TW")))
+        self.assertNotEqual(est(self.service.rows["2330.TW"]), fresh)
+        self.tick("2026-12-24T21:40")
+        self.assertEqual(est(self.service.rows["2330.TW"]), fresh)
+        with patch.object(self.service, "_analyse_many") as again:
+            self.service._remodel()
+        again.assert_not_called()  # 同一個模型只重算一次
+
     def test_broken_or_older_study_file_is_ignored(self):
         path = self.dir / "study.json"
         shipped = load_study(path)
