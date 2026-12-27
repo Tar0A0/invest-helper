@@ -139,6 +139,26 @@ class RulesTest(unittest.TestCase):
         at = {d: i for i, d in enumerate(s.days)}
         self.assertEqual([s.yoy(at[d]) for d in ("2026-11-10", "2026-12-10", "2026-12-11")], [None, 10.0, (10 + 10 - 70) / 3])
 
+    def test_finds_only_facts_of_that_day(self):
+        b, last = bars(400), 399
+        days = [x[0] for x in b]
+        quiet = {d: (100_000, -100_000) for d in days}  # 外資買、投信賣，剛好抵銷：不能說大機構在買
+        put = lambda i, close, volume=5_000_000: [*b[:i], (days[i], close, close, close, close, volume), *b[i + 1:]]
+        look = lambda b, **more: Series(inputs(b=b, **({"chips": quiet} | more))).finds(last)
+        top, bottom = max(x[4] for x in b), min(x[4] for x in b)
+        self.assertEqual(look(put(last, (top + bottom) / 2)), {})
+        self.assertEqual(look(put(last, (top + bottom) / 2, 12_400_000)), {})
+        self.assertEqual(look(put(last, (top + bottom) / 2, 12_500_000)), {"volume": 2.5})  # 剛好 2.5 倍就算
+        self.assertEqual(look(put(last, top * 1.1)), {"high": True})
+        self.assertEqual(look(put(last, bottom * 0.5)), {"low": True})
+        paid = put(last, max(x[4] for x in b[:last]) * 0.99)
+        self.assertEqual(look(paid, dividends={days[last]: top * 0.1}), {"high": True})  # 除息那天股價變低，含股利其實是新高
+        middle = put(last, (top + bottom) / 2)
+        for n, foreign, expected in ((5, 600_000, {"buying": [5, 10]}), (4, 600_000, {}), (5, 500_000, {}), (6, -1_100_000, {"selling": [6, 24]})):
+            self.assertEqual(look(middle, chips=quiet | {d: (foreign, -100_000) for d in days[-n:]}), expected)
+        self.assertEqual(look(middle, chips={d: (600_000, 0) for d in days[:-1]}), {})  # 當天的還沒公布
+        self.assertEqual(Series(inputs(b=bars(10))).finds(9), {})  # 剛上市、買得不多，不會當掉也不亂說
+
     def test_loss_at_the_stop_is_at_most_one_percent_of_all_money(self):
         for noise in (0.001, 0.012, 0.04, 0.09):
             s = Series(inputs(b=bars(400, noise=noise)))

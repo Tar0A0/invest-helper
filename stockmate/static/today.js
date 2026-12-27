@@ -8,7 +8,7 @@ export async function open(_, getLive) {
   let [data, path] = await Promise.all([api("/api/today"), loadPath()]);
   let days = String(memo.get("horizon") || 20), side = "top", all = false;
   const root = h("div", { class: "page today" });
-  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), computed: part(computedView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), digest: part(digestView), demo: part(demoView) };
+  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), scan: part(scanView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), digest: part(digestView), demo: part(demoView) };
   const picker = choices("看多久以後", "horizon", Object.entries(HORIZONS), days, (next) => {
     days = next;
     memo.set("horizon", days);
@@ -29,7 +29,7 @@ export async function open(_, getLive) {
     const nodes = {
       hero: parts.hero(taipeiDay(), data.task, path),
       market: parts.market(saved, index(live, data)),
-      computed: parts.computed(data.day, data.stage, live?.work),
+      scan: parts.scan(data.day, data.scan || [], data.finds || [], data.log || [], (live?.watchlist || []).map((w) => w.symbol), live?.work),
       mine: parts.mine(withQuotes(data.mine, live), scale(data.mine), trust, dayName(saved?.day), Boolean(live?.watchlist?.length)),
       extremes: parts.extremes(rows.slice(0, all ? 5 : 3), scale([...(data.top || []), ...(data.bottom || [])]), trust, data.analysed),
       events: parts.events(data.events),
@@ -37,11 +37,11 @@ export async function open(_, getLive) {
       demo: parts.demo(data.demo),
     };
     if (!root.childNodes.length) root.append(
-      nodes.hero, nodes.market,
+      nodes.hero, nodes.market, nodes.scan,
       h("div", { class: "row" },
-        h("div", { class: "side" }, h("section", { class: "mine", "aria-labelledby": "mine" }, h("div", { class: "heading" }, h("h2", { id: "mine" }, "我的股票"), picker), nodes.computed, nodes.mine), nodes.digest),
+        h("div", { class: "side" }, h("section", { class: "mine", "aria-labelledby": "mine" }, h("div", { class: "heading" }, h("h2", { id: "mine" }, "我的股票"), picker), nodes.mine)),
         h("div", { class: "side" }, nodes.events,
-          h("section", { class: "panel", "aria-labelledby": "extremes" }, h("h2", { id: "extremes" }, "估計一個月後"), sides, nodes.extremes, more), nodes.demo)));
+          nodes.digest, nodes.demo, h("section", { class: "panel" }, why("估計一個月後，誰漲最多、跌最多？", sides, nodes.extremes, more)))));
   }
   draw();
 
@@ -103,9 +103,31 @@ function marketView(b, idx) {
 
 // ------------------------------------------------------------ 個股
 
-function computedView(day, stage, work) {
-  return h("div", { class: "computed" }, work ? h("p", { class: "work" }, h("i", { "aria-hidden": "true" }), work)
-    : h("p", { class: "quiet" }, icon("clock"), !day ? "開著就會自己算，不用按按鈕" : `${when(day)}${stage === "night" ? "晚上" : "收盤後"}自動算好`));
+// 自動分析：一點是一檔看過的股票，打開哪一種，就亮起是哪幾檔
+function scanView(day, scan, finds, log, own, work) {
+  const working = work && h("p", { class: "work" }, h("i", { "aria-hidden": "true" }), work);
+  if (!scan.length) return h("section", { class: "panel scan empty-scan" }, h("h2", {}, "股伴自動找到的事"), working || h("p", { class: "empty" }, "收盤後，股伴會自己看完成交最多的 200 檔股票，把特別的事列在這裡。開著就好，不用按按鈕。"));
+  const special = new Set(finds.flatMap((f) => f.symbols)), dots = Object.fromEntries(scan.map(([s, pct]) => [s, h("i", { class: pct > 0 ? "up" : pct < 0 ? "down" : "" })]));
+  const field = h("div", { class: "dots", "aria-hidden": "true" }, Object.values(dots));
+  const light = (symbols) => { field.classList.toggle("lit", Boolean(symbols)); for (const [s, dot] of Object.entries(dots)) dot.classList.toggle("on", Boolean(symbols?.includes(s))); };
+  const time = (at) => (at.slice(0, 10) === day ? at.slice(11, 16) : `${Number(at.slice(5, 7))}/${Number(at.slice(8, 10))} ${at.slice(11, 16)}`);
+  const list = h("div", { class: "finds" });
+  list.append(...finds.map((f) => {
+    const mine = f.rows.length && f.symbols.filter((s) => own.includes(s)).length;
+    if (!f.count) return h("p", { class: "none" }, h("span", {}, f.title), h("span", {}, f.count == null ? "晚上才算得出來" : "這一天沒有"));
+    return h("details", { name: "finds", "data-key": `find ${f.key}`, ontoggle: () => light(finds.find((x) => list.querySelector(`[data-key="find ${x.key}"]`)?.open)?.symbols) },
+      h("summary", {}, h("b", {}, f.title), mine ? h("span", { class: "tag" }, `你的有 ${mine} 檔`) : null, h("span", { class: "many" }, h("b", {}, num(f.count, 0)), " 檔"), icon("chevron")),
+      h("div", { class: "inside" }, h("p", {}, f.meaning), h("p", { class: "careful" }, icon("care"), f.care),
+        h("ul", {}, f.rows.map((r) => h("li", {}, h("a", { href: `#look/${r.symbol}` }, r.name, " ", h("small", {}, code(r.symbol))), h("span", {}, r.text), move(r.pct)))),
+        f.count > f.rows.length && h("p", { class: "quiet" }, `先列 ${f.rows.length} 檔，另外還有 ${num(f.count - f.rows.length, 0)} 檔。`)));
+  }));
+  return h("section", { class: "panel scan" },
+    h("div", { class: "seen" }, h("h2", {}, "股伴自動找到的事"),
+      h("p", {}, `看完 ${when(day)}成交最多的股票和你的股票，一共 `, h("b", {}, num(scan.length, 0)), " 檔。其中 ", h("b", {}, num(special.size, 0)), " 檔有特別的事。"),
+      field, h("p", { class: "quiet" }, "一點是一檔股票，紅的漲、綠的跌。"),
+      working, log.length ? why(`它自己做完 ${log.length} 步，看每一步的時間`, h("ol", { class: "log" }, log.map((x) => h("li", {}, h("time", {}, time(x.at)), h("span", {}, x.text), h("span", {}, x.note.replace(/\d+/, (n) => num(n, 0)))))),
+        h("p", { class: "quiet" }, "沒有人按按鈕。電腦沒開的日子，下次打開股伴時會補做，所以時間可能比較晚。股價和買賣資料來自證交所、櫃買中心和 Yahoo。")) : null),
+    h("div", {}, list, h("p", { class: "quiet" }, "只列已經發生的事，不是猜漲跌，也不是買進清單。")));
 }
 
 // 「僅供參考」和測出來的準確度一定跟在數字旁邊

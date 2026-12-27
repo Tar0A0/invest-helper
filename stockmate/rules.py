@@ -9,6 +9,7 @@ import math
 import statistics
 from bisect import bisect_right
 from datetime import date
+from typing import Any
 
 from stockmate.market import INDEX, is_etf, round_down_to_tick
 
@@ -20,6 +21,7 @@ COST_PCT = 0.6  # 買進手續費、賣出手續費與證交稅
 CONDITIONS = {"trend": "長期在上漲", "revenue": "公司生意在成長", "inst": "大機構在買",
               "margin": "借錢買的人沒有變多", "value": "價格不算太貴", "yield": "每年發的現金不少"}
 USED = ("trend",)
+FINDS = {"volume": 2.5, "year": 250, "days": 5, "share": 0.1}  # 自動找特別的事：平常成交量的幾倍、一年幾個交易日、大機構連續幾天、占成交量多少。改了會自動重算
 PASSED, DECIDED = False, "2026-12-27"  # 規則有沒有通過 2022 年以後的檢驗、哪一天決定的。只決定一次，每週重做只更新數字；理由寫在 study.py 開頭
 
 
@@ -146,6 +148,29 @@ class Series:
         if k - back < 2 or (date.fromisoformat(self.days[i]) - date.fromisoformat(self._yoy_days[k])).days > 70:
             return None
         return statistics.fmean(self._yoy[k - back - 2 : k - back + 1])
+
+    def finds(self, i: int) -> dict[str, Any]:
+        """這一天發生了哪些特別的事。只列已經發生的事實，不猜漲跌。"""
+        out: dict[str, Any] = {}
+        usual = (self._volume[i] - self._volume[i - 20]) / 20 if i >= 20 else 0
+        if usual and self.bars[i][5] >= usual * FINDS["volume"]:
+            out["volume"] = round(self.bars[i][5] / usual, 1)
+        year = self.total[i - FINDS["year"] + 1 : i + 1] if i >= FINDS["year"] - 1 else [0.0]
+        if min(year) < max(year) == self.total[i]:
+            out["high"] = True
+        if self.total[i] == min(year) < max(year):
+            out["low"] = True
+        # 外資和投信要合起來看：指數換股時常是一邊賣、另一邊接走，只看一邊會誤會
+        first, side = i + 1, 0
+        while first > 0 and self._flow[first][3] > self._flow[first - 1][3]:
+            net = sum(self._flow[first][:2]) - sum(self._flow[first - 1][:2])
+            if not net or side and (net > 0) != (side > 0):
+                break
+            first, side = first - 1, net
+        volume, net = self._flow[i + 1][2] - self._flow[first][2], sum(self._flow[i + 1][:2]) - sum(self._flow[first][:2])
+        if i + 1 - first >= FINDS["days"] and volume and abs(net) / volume >= FINDS["share"]:
+            out["buying" if net > 0 else "selling"] = [i + 1 - first, round(abs(net) / volume * 100)]
+        return out
 
     # ------------------------------------------------------------ 判斷
 

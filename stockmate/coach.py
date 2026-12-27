@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 from stockmate.engine import ETF
 from stockmate.market import INDEX, is_etf, sell_tax_rate
-from stockmate.rules import AVOID, ENTER, WAIT, money
+from stockmate.rules import AVOID, ENTER, FINDS, WAIT, money
 
 BROAD = {ETF: "006208", "006208.TW": "0050"}  # 兩檔都照台灣 50 指數買，選一檔就好
 START_LESSON = "what-is-stock"
@@ -83,6 +84,26 @@ def breadth_text(up: int, down: int) -> str:
         return "漲的和跌的公司一樣多"
     many, few = max(up, down), min(up, down)
     return f"{'漲的比跌的多' if up > down else '跌的比漲的多'}" + (f"，{many / few:.1f} 倍" if few else "")
+
+
+# ------------------------------------------------------------ 自動找到的事
+
+FOUND = {  # 名稱、是什麼意思、新手容易誤會的地方
+    "volume": ("成交量突然變大", f"這一天買賣的股數，是平常（前 20 個交易日平均）的 {FINDS['volume']} 倍以上。", "有人大買，就有人大賣。量變大不代表會漲，先看當天是漲還是跌。"),
+    "high": ("漲到一年來最高", "把股利也算進去，這一天收在最近一年最高的位置。", "之後可能再漲，也可能回頭跌。不要因為怕錯過就追著買。"),
+    "low": ("跌到一年來最低", "把股利也算進去，這一天收在最近一年最低的位置。", "最低不等於便宜，之後還可能更低。"),
+    "buying": ("大機構連續買進", f"外資和國內基金合起來，連續 {FINDS['days']} 個交易日以上買的比賣的多，而且占成交量 {FINDS['share']:.0%} 以上。", "這是已經買完的紀錄，明天也可能改成賣，不用跟著買。"),
+    "selling": ("大機構連續賣出", f"外資和國內基金合起來，連續 {FINDS['days']} 個交易日以上賣的比買的多，而且占成交量 {FINDS['share']:.0%} 以上。", "賣出的原因很多，不一定是公司出問題。"),
+    "warned": ("被交易所列為注意或處置", "交易所發現這些股票最近的買賣不太正常。", "還沒買的先不要買。處置股票的買賣會受限制，想賣時不一定能馬上賣掉。"),
+}
+
+
+def find_text(key: str, value: Any) -> str:
+    if key == "volume":
+        return f"平常的 {value} 倍"
+    if key in ("buying", "selling"):
+        return f"連續 {value[0]} 天，占成交量 {value[1]}%"
+    return {"notice": "注意股票", "punish": "處置股票"}[value] if key == "warned" else ""
 
 
 # ------------------------------------------------------------ 買賣講評

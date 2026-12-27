@@ -30,7 +30,7 @@ from stockmate.market import INDEX, SYMBOL, TAIPEI, is_etf, is_trading_day, last
 from stockmate.notify import notify
 from stockmate.plan import QUESTIONS, make_plan
 from stockmate.practice import Practice, reference_price
-from stockmate.rules import ENTER, WAIT, Series, money
+from stockmate.rules import ENTER, FINDS, WAIT, Series, money
 from stockmate.store import Store
 
 log = logging.getLogger("stockmate")
@@ -41,6 +41,8 @@ TOP = 200
 BACKUPS = 7
 RETRY = 1800  # 資料還沒公布時，隔多久再問一次
 PUBLISHED = {"valuation": (16, 30), "chips": (18, 0), "margin": (20, 30)}  # 當天的檔案幾點起才有
+STEPS = {"prices": "抓下整個股市的收盤行情", "close": "分析成交最多的股票", "valuation": "抓每家公司的本益比", "chips": "抓外資和基金的買賣", "margin": "抓借錢買股票的張數",
+         "night": "加上這些資料，全部再算一次", "decide": "示範帳戶自己決定下一天要不要買賣", "digest": "電腦裡的 AI 寫好收盤重點"}  # 給人看的說法；名稱和 jobs 表一樣
 CHIP_DAYS = 25  # 法人與融資要最近 21 個交易日才算得出一個月的變化
 FINMIND_HOURLY = 250  # 官方上限 300，留一點餘裕，超過會被封鎖
 COMMON = re.compile(r"[1-9]\d{3}\.(TW|TWO)")  # 普通股，不含 ETF 與存託憑證
@@ -431,7 +433,7 @@ class Service:
         verdict = s.verdict(i) if single else None
         model, before = self.study["model"], estimate(s, self.study["model"], i - 1) if i else []
         return {"close": s.close[i], "pct": round((s.total[i] / s.total[i - 1] - 1) * 100, 2) if i else None, "past": past_moves(s), "forecast": estimate(s, model),
-                "verdict": verdict, "checks": s.checks(i) if single else [], "turnover": s.turnover[i],
+                "verdict": verdict, "checks": s.checks(i) if single else [], "finds": s.finds(i) if single else {}, "turnover": s.turnover[i],
                 "before": {"verdict": s.verdict(i - 1) if single and i else None, "est20": next((e["est_pct"] for e in before if e["days"] == 20), None)},
                 "stop": s.stop_price(i) if single and i else None, "stop_pct": round((s.stop_price(i) / s.close[i] - 1) * 100, 1) if single and i else None,
                 "max_position_pct": s.max_position_pct(i) if single and i else None}
@@ -590,8 +592,8 @@ class Service:
         return None
 
     def _remodel(self) -> bool | None:
-        """每週檢驗或程式改版換了模型：存著的分析重算，「今天」和「看股票」的估計才會一樣。"""
-        mark, day = hashlib.md5(json.dumps(self.study["model"]).encode()).hexdigest(), self.settled()
+        """每週檢驗或程式改版換了模型或門檻：存著的分析重算，「今天」和「看股票」的估計才會一樣。"""
+        mark, day = hashlib.md5(json.dumps([self.study["model"], FINDS]).encode()).hexdigest(), self.settled()
         if self.setting("model") == mark:
             return None
         if not self.done("close", day):
@@ -759,6 +761,7 @@ class Service:
             self.work.pop("other", None)
         self.digest_error = None
         self.store.save_rows("digests", [(day, text, json.dumps(llm.unknown_numbers(text, source)))])
+        self._finish("digest", day)
         return None
 
     def _weekly_study(self) -> bool | None:
@@ -1038,8 +1041,29 @@ class Service:
         return {"day": day, "stage": day and ("night" if self.done("night", day) else "close"), "task": self._task(notes, breadth, seen), "breadth": breadth,
                 "index": index and {"close": index["close"], "pct": index["pct"]}, "mine": [self._row(s, warned) for s in self.mine() if s in rows],
                 "top": [self._row(s, warned) for _, s in ranked[:5]], "bottom": [self._row(s, warned) for _, s in ranked[::-1][:5]], "analysed": len(stocks),
+                "scan": sorted(([s, rows[s]["pct"] or 0] for s in stocks), key=lambda x: -x[1]), "finds": self._found(stocks, warned, day) if day else [], "log": self._log(day) if day else [],
                 "trusted": {h: bool(t["passed"]) for h, t in self.study["forecast_test"].items()}, "accuracy": self.accuracy("stock"), "events": events,
                 "digest": digest[0] | {"unknown": json.loads(digest[0]["unknown"])} if digest else None, "digest_error": self.digest_error, "demo": self._demo(day) if day else None}
+
+    def _found(self, stocks: list[str], warned: dict[str, Any], day: str) -> list[dict[str, Any]]:
+        """每一種特別的事有哪幾檔，最明顯的排前面。法人資料晚上才公布，還沒有時 count 是 None。"""
+        size = {"volume": lambda s, v: v, "buying": lambda s, v: v[1], "selling": lambda s, v: v[1]}
+        out, night = [], self.done("chips", day)
+        for key, (title, meaning, care) in coach.FOUND.items():
+            hits = [(s, warned[s]["kind"]) for s in stocks if s in warned] if key == "warned" else [(s, f[key]) for s in stocks if key in (f := self.rows[s].get("finds") or {})]
+            hits.sort(key=lambda x: size.get(key, lambda s, v: self.rows[s]["turnover"] or 0)(*x), reverse=True)
+            out.append({"key": key, "title": title, "meaning": meaning, "care": care, "count": len(hits) if night or key not in ("buying", "selling") else None, "symbols": [s for s, _ in hits],
+                        "rows": [{"symbol": s, "name": self.name_of(s), "pct": self.rows[s]["pct"], "text": coach.find_text(key, v)} for s, v in hits[:5]]})
+        return out
+
+    def _log(self, day: str) -> list[dict[str, Any]]:
+        """這一天自動做完的每一步，時間和檔數都是當時記下的。"""
+        jobs = {r["name"]: r for r in self.store.rows("SELECT name, at, note FROM jobs WHERE day = ?", (day,))}
+        steps = [{"text": text, "at": jobs[name]["at"], "note": jobs[name]["note"]} for name, text in STEPS.items() if name in jobs]
+        checked = self.store.rows("SELECT COUNT(*) AS n FROM forecasts WHERE due = ? AND est_pct IS NOT NULL", (day,))[0]["n"]
+        if checked and "close" in jobs:
+            steps.append({"text": "拿以前的估計和實際漲跌對答案", "at": jobs["close"]["at"], "note": f"{checked} 筆"})
+        return sorted(steps, key=lambda x: x["at"])
 
     def _events(self, warned: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
         """（我的股票有哪些事, 其中今天值得看一眼的）。都由程式算出，AI 只負責寫成文字。"""
