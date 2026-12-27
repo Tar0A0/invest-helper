@@ -17,12 +17,12 @@ function startPage(live) {
   const watch = part((list) => h("section", {}, h("h2", {}, "我的自選股"),
     list.length ? h("ul", { class: "watch" }, list.map((s) => h("li", {}, h("a", { href: `#look/${s.symbol}` },
       h("span", { class: "name" }, h("b", {}, s.name), h("small", {}, code(s.symbol), s.warning && h("span", { class: "tag warn" }, WARNING[s.warning.kind || s.warning] || "注意股票"))),
-      spark(s.spark, 120, 40), h("span", { class: "quote" }, h("b", {}, s.price == null ? "等報價" : num(s.price)), s.pct == null ? null : move(s.pct))))))
+      spark(s.spark, 300, 84), h("span", { class: "quote" }, h("b", {}, s.price == null ? "等報價" : num(s.price)), s.pct == null ? null : move(s.pct))))))
       : h("p", { class: "empty" }, "還沒有。打開一檔股票，按「加入自選」就會出現在這裡。")));
   const rows = (l) => (l.watchlist || []).map((w) => ({ ...w, price: l.quotes?.[w.symbol]?.price, pct: l.quotes?.[w.symbol]?.pct }));
   return {
     node: h("div", { class: "page look" }, h("h1", { tabindex: "-1", "data-short": "看股票" }, "想看哪一檔？"),
-      finder("公司名稱或代號", goTo), watch(rows(live)), sectorBrowser()),
+      h("div", { class: "panel" }, finder("公司名稱或代號", goTo)), watch(rows(live)), sectorBrowser()),
     update: (next) => { watch(rows(next)); },
   };
 }
@@ -134,7 +134,7 @@ function stockPage(s, getLive) {
         closes.length > 1 && h("figure", {}, spark(closes, 420, 130, `最近 ${closes.length} 個交易日的收盤價`), h("figcaption", {}, `最近 ${closes.length} 個交易日 `, move((closes.at(-1) / closes[0] - 1) * 100)))),
       s.warning && h("div", { class: "alertbox" }, icon("care"), h("div", {}, h("b", {}, s.warning.kind === "punish" ? "處置股票：買賣受到限制" : "注意股票：最近的買賣不太正常"), h("p", {}, s.warning.text), h("p", {}, "證交所或櫃買中心公布的警告。新手先不要買。"))),
       s.exdate && h("div", { class: "infobox" }, icon("clock"), h("div", {}, h("b", {}, `${when(s.exdate.day)}除權息${exdateGets(s.exdate)}`), why("這是什麼意思？", h("p", {}, "那天股價會先扣掉發出來的金額，看起來像下跌，不是賠錢。那天或之後才買的人領不到。")))),
-      h("nav", { class: "stepper", "aria-label": "5 個步驟" }, tabs), h("p", { class: "toggle" }, toggle), stage),
+      h("div", { class: "study" }, h("div", { class: "rail" }, h("nav", { class: "stepper", "aria-label": "5 個步驟" }, tabs), h("p", { class: "toggle" }, toggle)), stage)),
     update: (live) => { price(live.quotes?.[symbol]); },
   };
 }

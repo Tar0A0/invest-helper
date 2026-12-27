@@ -179,7 +179,7 @@ export function finder(label, pick) {
   let turn = 0, timer, found = [];
   const list = h("ul", { class: "found" });
   const message = messageLine();
-  const input = h("input", { id: "find", type: "text", autocomplete: "off", spellcheck: "false", placeholder: "例如 2330、台積電、0050" });
+  const input = h("input", { id: "find", type: "text", autocomplete: "off", spellcheck: "false", placeholder: "例如 2330 或台積電" });
   const button = h("button", { type: "submit" }, "找");
 
   async function search() {

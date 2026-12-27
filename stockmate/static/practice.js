@@ -23,7 +23,7 @@ export async function open(arg, getLive) {
   const root = h("div", { class: "page practice" },
     h("p", { class: "fakebar" }, h("span", { class: "tag fake" }, icon("practice"), "假錢"), "錢是假的，股價是真的，放心按"),
     h("div", { class: "purse" }, h("h1", { tabindex: "-1", "data-short": "練習" }, "練習買賣"), account),
-    h("div", { class: "row" }, h("div", { class: "side" }, form, compare), h("div", { class: "side" }, waiting, holding, history)));
+    h("div", { class: "row" }, h("div", { class: "side" }, form, history), h("div", { class: "side" }, waiting, holding, compare)));
   return {
     node: root,
     async update(live, changed) {
@@ -62,7 +62,7 @@ function waitingView(orders, reload) {
 const sentence = (o) => `${o.side === "buy" ? "買" : "賣"} ${num(o.shares, 0)} 股${o.name}，${o.limit == null ? "用開盤的價錢" : `一股${o.side === "buy" ? "最多" : "最少"} ${yuan(o.limit, 2)}`}`;
 
 function holdingView(positions) {
-  return h("section", { class: "holding" }, h("h2", {}, "用假錢買的股票"),
+  return h("section", { class: "holding", hidden: !positions.length }, h("h2", {}, "用假錢買的股票"),
     positions.length ? h("ul", { class: "slips" }, positions.map((p) => h("li", {},
       h("p", { class: "two" }, h("a", { href: `#look/${p.symbol}` }, p.name), h("b", {}, yuan(p.value))),
       h("p", { class: "two quiet" }, h("span", {}, `${num(p.shares, 0)} 股，一股 ${num(p.avg, 2)} 買`), move(p.profit_pct)),
@@ -177,7 +177,7 @@ function historyView(trades) {
     h("p", { class: "quiet" }, `${when(t.day)}，手續費 ${yuan(t.fee)}${t.tax ? `，稅 ${yuan(t.tax)}` : ""}${t.reason ? `。${t.reason}` : ""}`),
     t.review && (i === open ? review(t.review) : folded(t)))));
   const long = (rows, label) => [list(rows.slice(0, 3), 0), rows.length > 3 ? why(`${label}更早的 ${rows.length - 3} 筆`, list(rows.slice(3))) : null];
-  return h("section", { class: "history" }, h("h2", {}, "買賣講評"),
+  return h("section", { class: "history", hidden: !newest.length }, h("h2", {}, "買賣講評"),
     mine.length ? long(mine, "我") : h("p", { class: "empty" }, "成交以後，股伴會說這一筆哪裡做得好、哪裡要小心。"),
     demo.length ? why(`AI 示範帳戶的 ${demo.length} 筆買賣和原因`, list(demo)) : null);
 }

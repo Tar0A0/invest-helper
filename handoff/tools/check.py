@@ -33,7 +33,10 @@ class Run:
 
 def until(p, js):  # 網頁禁止 eval，所以自己輪詢
     for _ in range(80):
-        if p.evaluate(js): return
+        try:
+            if p.evaluate(js): return
+        except Exception as e:  # 頁面剛好在重新整理，等一下再問
+            if "context was destroyed" not in str(e): raise
         p.wait_for_timeout(75)
     raise TimeoutError(js)
 
@@ -136,7 +139,7 @@ def tools(r):
     p = r.open("", "#look/2330.TW"); r.ok(p.locator(".stepper .grade").count() == 0, "還沒看的步驟不先給結論")
     for i in range(4): p.locator(".step:visible .onlystep button").first.click()
     r.ok(p.locator(".stepper .grade").count() == 4 and p.locator(".sum4 .grade").count() == 4, "第 5 步把前四步的結論放在一起"); r.ok(p.locator(".stepper .grade").all_text_contents() == p.locator(".sum4 .grade").all_text_contents(), "兩邊的結論一樣")
-    p.wait_for_timeout(300); at = p.evaluate("[document.querySelector('.step:not([hidden]) h2').getBoundingClientRect().top, document.querySelector('.stepper').getBoundingClientRect().bottom]"); r.ok(at[0] >= at[1] - 1, f"步驟標題沒有被蓋住 {at}")
+    p.wait_for_timeout(300); at = p.evaluate("[document.querySelector('.step:not([hidden]) h2').getBoundingClientRect().top, (innerWidth > 1080 ? document.querySelector('.top') : document.querySelector('.stepper')).getBoundingClientRect().bottom]"); r.ok(at[0] >= at[1] - 1, f"步驟標題沒有被蓋住 {at}")
     p.locator(".sum4 button").nth(2).click(); r.ok(p.locator(".step:visible h2").inner_text().startswith("3."), "點結論回到那一步"); r.done(p, "五步結論")
     p = r.open("", "#learn"); p.locator("#ask-open").click(); r.ok(p.evaluate("document.activeElement.id") == "question", "每一頁都能問 AI"); r.ok(p.locator(".idea").count() == 3, "有現成的問題"); p.keyboard.press("Escape"); r.ok(p.locator("#ask").is_hidden() and p.evaluate("document.activeElement.id") == "ask-open", "Esc 關掉，游標回到按鈕")
     p.goto(f"{BASE}/#look/2330.TW"); p.wait_for_selector(".step:visible"); p.locator(".who button:has-text('問 AI')").click(); r.ok("台積電" in p.inner_text(".about"), "知道正在看哪一檔"); p.locator(".iconbutton").click(); r.ok(p.evaluate("document.activeElement.textContent") == "問 AI", "關掉後回到原本的按鈕"); p.locator("nav a").nth(1).click(); p.wait_for_selector(".learn"); r.ok(p.evaluate("document.querySelector('.about').textContent") == "", "離開股票頁就不再帶那一檔"); r.done(p, "問 AI 面板")
@@ -218,9 +221,9 @@ CONTRAST = """() => { const lum = c => { const v = c.map(x => { x /= 255; return
   if (size < 15) out.add(`字太小 ${size} ${e.tagName}.${e.className} ${e.textContent.trim().slice(0,12)}`) }
  for (const e of document.querySelectorAll('main a[href], main button, main input, main summary, nav a')) { if (!e.checkVisibility()) continue; const q = e.getBoundingClientRect(); if (!(e.innerText || e.getAttribute('aria-label') || e.labels?.length)) out.add('沒有名字 ' + e.outerHTML.slice(0,80)); if ((e.tagName === 'BUTTON' && !e.className.includes('link')) && q.height < 40) out.add('按鈕太小 ' + e.innerText + q.height) }
  return [...out] }"""
-def crawl(r):
+def crawl(r, pages=("today", "learn", "learn/scams", "practice", "practice/2330.TW")):
     """每一頁的每個連結和按鈕都按一次，每次都從乾淨的頁面開始找下一個。"""
-    for where in ("today", "learn", "learn/scams", "practice", "practice/2330.TW", "look", "look/2330.TW", "look/0050.TW", "plan"):
+    for where in pages:
         p = r.open("expired.demostocks", f"#{where}"); p.wait_for_timeout(500)
         for issue in p.evaluate(CONTRAST): r.ok(False, f"{where} {issue}")
         count = p.locator("main a[href^='#'], main button, main summary, main input[type=radio]").count(); clicked = 0
@@ -232,6 +235,7 @@ def crawl(r):
                 if "靠什麼" in name or "風險" in name or "注意什麼" in name: p.wait_for_selector("text=回答好了")
                 r.stuck(p, f"{where} 按「{name}」"); r.fits(p, f"{where} 按「{name}」")
         r.ok(clicked > 0, f"{where}：按了 {clicked} 個"); r.done(p, f"{where} 全部按過")
+def crawl2(r): crawl(r, ("look", "look/2330.TW", "look/0050.TW", "plan"))
 
 def job(size, only):
     with sync_playwright() as pw:
@@ -243,7 +247,7 @@ def job(size, only):
             print(f"{size} {f.__name__} {time.time() - t:.0f} 秒", flush=True)
         b.close()
 if __name__ == "__main__":
-    groups = [[onboarding, change_answers, practice, tools], [look, ask], [failures, live], [crawl]]
+    groups = [[onboarding, change_answers, practice, tools], [look, ask], [failures, live], [crawl], [crawl2]]
     if sys.argv[1:]: groups = [[globals()[n]] for n in sys.argv[1:]]
     ts = [threading.Thread(target=job, args=(s, g)) for s in SIZES for g in groups]; [t.start() for t in ts]; [t.join() for t in ts]
     print(f"通過 {len(passed)}，問題 {len(bad)}"); print("\n".join(sorted(set(bad))))

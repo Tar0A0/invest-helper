@@ -22,7 +22,7 @@ function listPage(lessons) {
     h("div", { class: "heading" }, h("h2", {}, "全部 8 課"), h("p", { class: "quiet" }, `學完 ${done} 課`)),
     h("div", { class: "bar", "aria-hidden": "true" }, lessons.map((l) => h("i", { class: l.score != null ? "past" : l === next ? "now" : "" }))),
     h("ol", { class: "lessons" }, lessons.map((l, i) => h("li", {}, h("a", { href: `#learn/${l.id}`, class: l.score != null ? "done" : l === next ? "now" : "" },
-      h("span", { class: "tile" }, icon(LESSON_ICON[l.id] || "learn")), h("span", { class: "what" }, h("b", {}, `${i + 1}. ${l.title}`), h("small", {}, l.goal)),
+      h("span", { class: "cover" }, lessonCover(l.id)), h("span", { class: "tile" }, icon(LESSON_ICON[l.id] || "learn")), h("span", { class: "what" }, h("b", {}, `${i + 1}. ${l.title}`), h("small", {}, l.goal)),
       h("span", { class: "state" }, l.score != null ? [icon("good"), `答對 ${l.score} 題`] : progress(l.id).at ? "上到一半" : `${l.minutes} 分鐘`))))));
 }
 

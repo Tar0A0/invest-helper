@@ -8,7 +8,7 @@ export async function open(_, getLive) {
   let [data, path] = await Promise.all([api("/api/today"), loadPath()]);
   let days = String(memo.get("horizon") || 20), side = "top", all = false;
   const root = h("div", { class: "page today" });
-  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), computed: part(computedView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), more: part(moreView) };
+  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), computed: part(computedView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), digest: part(digestView), demo: part(demoView) };
   const picker = choices("看多久以後", "horizon", Object.entries(HORIZONS), days, (next) => {
     days = next;
     memo.set("horizon", days);
@@ -22,7 +22,7 @@ export async function open(_, getLive) {
   function draw() {
     const live = getLive(), saved = newer(live?.breadth, data.breadth);
     const trust = [days, data.trusted?.[days], data.accuracy?.[days]];
-    const rows = data[side] || [], max = widest([...(data.mine || []), ...(data.top || []), ...(data.bottom || [])].map((r) => r.est?.[days]));
+    const rows = data[side] || [], scale = (list) => widest((list || []).map((r) => r.est?.[days]));
     more.textContent = all ? "只看 3 檔" : `看全部 ${rows.length} 檔`;
     more.hidden = rows.length <= 3;
     sides.hidden = !(data.top?.length || data.bottom?.length);
@@ -30,17 +30,18 @@ export async function open(_, getLive) {
       hero: parts.hero(taipeiDay(), data.task, path),
       market: parts.market(saved, index(live, data)),
       computed: parts.computed(data.day, data.stage, live?.work),
-      mine: parts.mine(withQuotes(data.mine, live), max, trust, dayName(saved?.day), Boolean(live?.watchlist?.length)),
-      extremes: parts.extremes(rows.slice(0, all ? 5 : 3), max, trust, data.analysed),
+      mine: parts.mine(withQuotes(data.mine, live), scale(data.mine), trust, dayName(saved?.day), Boolean(live?.watchlist?.length)),
+      extremes: parts.extremes(rows.slice(0, all ? 5 : 3), scale([...(data.top || []), ...(data.bottom || [])]), trust, data.analysed),
       events: parts.events(data.events),
-      more: parts.more(data.digest, data.digest_error, data.demo),
+      digest: parts.digest(data.digest, data.digest_error),
+      demo: parts.demo(data.demo),
     };
     if (!root.childNodes.length) root.append(
-      h("div", { class: "row first" }, nodes.hero, nodes.market),
+      nodes.hero, nodes.market,
       h("div", { class: "row" },
-        h("section", { class: "mine", "aria-labelledby": "mine" }, h("div", { class: "heading" }, h("h2", { id: "mine" }, "我的股票"), picker), nodes.computed, nodes.mine, nodes.more),
-        h("div", { class: "side" },
-          h("section", { class: "panel", "aria-labelledby": "extremes" }, h("h2", { id: "extremes" }, "估計一個月後"), sides, nodes.extremes, more), nodes.events)));
+        h("div", { class: "side" }, h("section", { class: "mine", "aria-labelledby": "mine" }, h("div", { class: "heading" }, h("h2", { id: "mine" }, "我的股票"), picker), nodes.computed, nodes.mine), nodes.digest),
+        h("div", { class: "side" }, nodes.events,
+          h("section", { class: "panel", "aria-labelledby": "extremes" }, h("h2", { id: "extremes" }, "估計一個月後"), sides, nodes.extremes, more), nodes.demo)));
   }
   draw();
 
@@ -64,11 +65,17 @@ function picture(href, path) {
   return (page === "learn" && lessonCover(id)) || art({ plan: path?.steps[0].done === false ? "plan" : "basket", practice: "bill", look: "lens", learn: "steps" }[page] || "rest");
 }
 
+// 撕日曆：今天是哪一天，一眼就看到
+function calendar(day) {
+  const [, month, date] = day.split("-").map(Number);
+  return h("div", { class: "tear" }, h("p", { class: "sr" }, when(day, true)), h("div", { "aria-hidden": "true" }, h("span", {}, `${month} 月`), h("b", {}, date), h("span", {}, `星期${"日一二三四五六"[new Date(`${day}T00:00`).getDay()]}`)));
+}
+
 function heroView(day, task, path, close) {
-  if (path?.finished) return h("section", { class: "hero" }, h("div", { class: "say-it" }, h("h1", { tabindex: "-1", "data-short": "今天" }, phrases("三步都完成了，做得好")),
+  if (path?.finished) return h("section", { class: "hero dated" }, calendar(day), h("div", { class: "say-it" }, h("h1", { tabindex: "-1", "data-short": "今天" }, phrases("三步都完成了，做得好")),
     h("p", {}, "以後每天打開，看這裡的一件事就好。"), track(path.steps), h("button", { type: "button", onclick: close }, "知道了，看今天")), h("div", { class: "frame" }, art("rest")));
-  return h("section", { class: "hero" },
-    h("div", { class: "say-it" }, h("p", { class: "date" }, when(day, true)),
+  return h("section", { class: "hero dated" }, calendar(day),
+    h("div", { class: "say-it" }, h("p", { class: "date" }, "今天只要做這件事"),
       h("h1", { tabindex: "-1", "data-short": "今天" }, phrases(task?.title || "今天沒有要做的事")),
       task?.why && h("p", {}, task.why),
       task?.href && h("a", { class: "button", href: task.href }, task.label),
@@ -84,14 +91,14 @@ function marketView(b, idx) {
   const more = b.up >= b.down, times = Math.min(b.up, b.down) ? Math.max(b.up, b.down) / Math.min(b.up, b.down) : null;
   const cut = (kind) => { const node = h("i", { class: kind }); node.style.flexGrow = b[kind]; return node; };
   return h("section", { class: "panel market" },
-    h("div", { class: "heading" }, head, h("p", { class: "quiet" }, `${dayName(b.day)}${b.live ? ` ${String(b.at || "").slice(11, 16)}` : " 收盤"}`)),
+    h("div", {}, h("div", { class: "heading" }, head, h("p", { class: "quiet" }, `${dayName(b.day)}${b.live ? ` ${String(b.at || "").slice(11, 16)}` : " 收盤"}`)),
     b.up === b.down ? h("p", { class: "ratio" }, "漲跌一樣多")
-      : h("p", { class: "ratio" }, times && h("b", { class: more ? "up" : "down" }, `${num(times, 1)} 倍`), h("span", {}, times ? (more ? "漲的比跌的多" : "跌的比漲的多") : more ? "全部都在漲" : "全部都在跌")),
-    h("div", { class: "tug3", "aria-hidden": "true" }, cut("up"), cut("flat"), cut("down")),
-    h("ul", { class: "counts" }, [["up", "漲"], ["flat", "沒變"], ["down", "跌"]].map(([k, text]) => h("li", { class: k }, h("b", {}, num(b[k], 0)), ` 家${text}`))),
-    idx?.close != null && h("p", { class: "index" }, "加權指數 ", h("b", {}, num(idx.close, 0)), " ", move(idx.pct, 2)),
+      : h("p", { class: "ratio" }, times && h("b", { class: more ? "up" : "down" }, `${num(times, 1)} 倍`), h("span", {}, times ? (more ? "漲的比跌的多" : "跌的比漲的多") : more ? "全部都在漲" : "全部都在跌"))),
+    h("div", {}, h("div", { class: "tug3", "aria-hidden": "true" }, cut("up"), cut("flat"), cut("down")),
+    h("ul", { class: "counts" }, [["up", "漲"], ["flat", "沒變"], ["down", "跌"]].map(([k, text]) => h("li", { class: k }, h("b", {}, num(b[k], 0)), ` 家${text}`)))),
+    h("div", {}, idx?.close != null && h("p", { class: "index" }, h("span", {}, "加權指數 "), h("b", {}, num(idx.close, 0)), " ", move(idx.pct, 2)),
     why("加權指數是什麼？", h("p", {}, "整個股市的總分數。所有上市公司合起來漲，它就漲。"),
-      b.limit_up != null && h("p", {}, `一天最多漲跌 10%。這天有 ${num(b.limit_up, 0)} 家漲到上限，${num(b.limit_down, 0)} 家跌到下限。`)));
+      b.limit_up != null && h("p", {}, `一天最多漲跌 10%。這天有 ${num(b.limit_up, 0)} 家漲到上限，${num(b.limit_down, 0)} 家跌到下限。`))));
 }
 
 // ------------------------------------------------------------ 個股
@@ -147,16 +154,18 @@ export const WARNING = { notice: "注意股票", punish: "處置股票" };
 
 const eventsView = (events) => h("section", { class: "panel events", hidden: !events?.length }, h("h2", {}, icon("bell"), "你的股票有這些事"), h("ul", {}, (events || []).map((e) => h("li", {}, e))));
 
-function moreView(digest, digestError, demo) {
-  const [next, ...rest2] = String(demo?.next || "").match(/[^。]+。?/g) || [];
+function digestView(digest, digestError) {
   const [first, ...rest] = String(digest?.text || "").split(/\n+/).filter((t) => t.trim());
-  return h("div", { class: "more" },
-    h("section", { class: "panel" }, h("h2", {}, icon("bot"), "收盤重點"),
-      digest ? [h("p", {}, first), rest.length ? why("看全文", ...rest.map((t) => h("p", {}, t))) : null, unknownLine(digest.unknown), h("p", { class: "quiet" }, `${when(digest.day)}，你電腦裡的 AI 寫的`)]
-        : h("p", {}, digestError ? `AI 這次沒有寫成：${digestError} 分析不受影響。` : "晚上資料到齊後，AI 會自動寫好。")),
-    h("section", { class: "panel" }, h("h2", {}, icon("practice"), "AI 示範帳戶", h("span", { class: "tag fake" }, "假錢")),
+  return h("section", { class: "panel" }, h("h2", {}, icon("bot"), "收盤重點"),
+      digest ? [h("p", {}, first), ...rest.map((t) => h("p", {}, t)), unknownLine(digest.unknown), h("p", { class: "quiet" }, `${when(digest.day)}，你電腦裡的 AI 寫的`)]
+        : h("p", {}, digestError ? `AI 這次沒有寫成：${digestError} 分析不受影響。` : "晚上資料到齊後，AI 會自動寫好。"));
+}
+
+function demoView(demo) {
+  const [next, ...rest] = String(demo?.next || "").match(/[^。]+。?/g) || [];
+  return h("section", { class: "panel" }, h("h2", {}, icon("practice"), "AI 示範帳戶", h("span", { class: "tag fake" }, "假錢")),
       demo?.actions?.length ? h("ul", { class: "acts" }, demo.actions.map((a) => h("li", {}, h("b", {}, a.text), h("small", {}, a.reason)))) : h("p", {}, demo ? "這一天沒有買賣。" : "第一次收盤分析完，它就會自己開始買賣給你看。"),
-      next && h("p", {}, next), rest2.length ? why("還有呢？", h("p", {}, rest2.join(""))) : null, h("a", { href: "#practice" }, "和我的成績比一比")));
+      next && h("p", {}, next), rest.length ? why("還有呢？", h("p", {}, rest.join(""))) : null, h("a", { href: "#practice" }, "和我的成績比一比"));
 }
 
 export const unknownLine = (unknown) => (unknown?.length ? h("p", { class: "warnline" }, icon("care"), `AI 提到的這些數字在資料裡找不到，先不要相信：${unknown.join("、")}`) : null);
