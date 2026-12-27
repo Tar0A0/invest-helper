@@ -49,6 +49,9 @@ def _check(answers):
     return clean
 
 
+CRASH = 58  # 加權指數收盤 2007-10-29 的 9,810 點到 2008-11-20 的 4,090 點
+
+
 def make_plan(answers, etf):
     """etf 是 study.json 的 "etf"。
 
@@ -67,7 +70,14 @@ def make_plan(answers, etf):
         reasons.append(f"存款加上一整年可以投資的錢是 {year:,} 元，不到 1,000 元。買這麼少，手續費占的比例太重，所以先存錢。")
     if reasons:
         return _save_first(a, worst, reasons)
-    return _invest(a, etf, worst)
+    plan = _invest(a, etf, worst)
+    invested = plan["lump_etf"] + plan["monthly_etf"] * 12
+    if invested < 1000:  # 一年湊不到 1,000 元，連買 1 股都可能不夠
+        need = -(-100_000 // plan["stock_pct"])
+        first = _save_first(a, worst, [*plan["math"][:2], f"照這個比例，一整年只有 {invested:,} 元可以買 ETF，不到 1,000 元。買這麼少，手續費占的比例太重，所以先存錢。"])
+        first["steps"][-1]["text"] = f"存到約 {need:,} 元，再回來重新回答這 5 題。"
+        return first
+    return plan
 
 
 def _save_first(a, worst, math):
@@ -118,7 +128,7 @@ def _invest(a, etf, worst):
 
     lump, monthly_etf = savings * pct // 100, monthly * pct // 100
     keep, monthly_keep = savings - lump, monthly - monthly_etf
-    one, group = lump // 10, lump // 5
+    one, group = (lump // 10, lump // 5) if lump >= 10_000 else (0, 0)  # 一檔不到 1,000 元的個股沒有意義
     # 金額小就少分幾次，免得每次都被收最低手續費
     months = min(12 if loss <= 20 else 6, max(1, lump // 1000))
     year = lump + monthly_etf * 12
@@ -133,7 +143,8 @@ def _invest(a, etf, worst):
     if monthly_etf:
         rest = f"另外 {monthly_keep:,} 元存銀行。" if monthly_keep else ""
         steps.append({"title": f"每月買 {monthly_etf:,} 元 ETF",
-                      "text": f"每個月領到薪水後，用 {monthly_etf:,} 元買 0050 或 006208，選一檔就好。{rest}"})
+                      "text": f"每個月領到薪水後，用 {monthly_etf:,} 元買 0050 或 006208，選一檔就好。{rest}"
+                              + ("金額不到 1,000 元，可以先存著，湊到約 1,000 元再買一次。" if monthly_etf < 1000 else "")})
     if lump:
         if months > 1:
             math.append(f"{lump:,} 元分 {months} 個月買，每個月約 {lump // months:,} 元。")
@@ -146,6 +157,8 @@ def _invest(a, etf, worst):
         steps.append({"title": f"留 {keep:,} 元在銀行", "text": "這筆錢不買股票。股票大跌時，它不會跟著變少。"})
     math.append(f"買滿一年，放進股票的錢是 {year:,} 元。0050 再跌 {worst:g}% 的話，會少約 {hurt:,} 元。")
     math.append(f"那時你全部的錢是 {total:,} 元，少 {hurt:,} 元等於少 {hurt * 100 / total:.1f}%，沒有超過你選的 {loss}%。")
+    crash = round(year * CRASH / 100)
+    math.append(f"但是更早以前跌得更深：2007 到 2008 年，整個股市跌了約 {CRASH}%。再來一次的話，會少約 {crash:,} 元，等於少 {crash * 100 / total:.1f}%。")
     if one:
         math.append(f"個股（單一公司的股票）最多占 {lump:,} 元的兩成，合計 {group:,} 元；一檔最多一成，{one:,} 元。")
         limit = f"個股合計不超過 {group:,} 元，一檔不超過 {one:,} 元，用來代替一部分 ETF，不是另外再加錢。"
@@ -156,7 +169,7 @@ def _invest(a, etf, worst):
         {"title": "一年檢查一次", "text": "每年，或是換工作、結婚、要買房時，回來重新回答這 5 題。"},
     ]
 
-    cautions = [_DEBT, f"過去最多跌 {worst:g}%，不代表以後不會跌更多。",
+    cautions = [_DEBT, f"過去 {etf['years']} 年最多跌 {worst:g}%，不代表以後不會跌更多。2007 到 2008 年，整個股市跌過約 {CRASH}%。",
                 "0050 裡台積電一家就占很大一部分。再另外買台積電，不會更分散。"]
     if 0 < monthly_etf < 1000 or 0 < lump < 1000:
         cautions.append("一次買不到 1,000 元時，最低手續費占的比例很重。可以先存著，湊到約 1,000 元再買一次。")

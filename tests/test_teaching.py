@@ -56,6 +56,17 @@ class PlanTest(unittest.TestCase):
         self.assertTrue(any("手續費" in c for c in plan(savings=0, monthly=500)["cautions"]))
         self.assertFalse(any("手續費" in c for c in plan()["cautions"]))
 
+    def test_unusable_amounts_become_saving_first(self):
+        p = plan(savings=0, monthly=100, loss=10)  # 以前會叫人每月買 25 元 ETF
+        self.assertFalse(p["ready"])
+        self.assertIn("4,000 元", p["steps"][-1]["text"])
+        p = plan(savings=9000, monthly=0)  # 一檔個股 495 元沒有意義，不寫金額
+        self.assertEqual(p["single_stock_max"], 0)
+        self.assertNotIn("一檔不超過", str(p))
+
+    def test_says_that_deeper_falls_happened(self):
+        self.assertTrue(any("58%" in line and "102,080 元" in line for line in plan()["math"]))  # 176000 * 58%
+
     def test_never_more_than_the_person_has(self):
         for savings, monthly, years, loss, worst in product(
                 (0, 1, 999, 12345, 1_000_000_000), (0, 1, 333, 10_000_000), ("3-5", "5-10", "10+"), (10, 20, 30, 50), (8.0, 20.0, 33.96, 60.0)):
