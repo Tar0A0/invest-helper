@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>股伴</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23fff'/%3E%3Crect width='32' height='9' fill='%232b46b8'/%3E%3Cpath d='M9 25V17M16 25v-5M23 25V13' stroke='%232b46b8' stroke-width='4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到內容</a>
+<header class="top">
+  <a class="brand" href="#today">股伴</a>
+  <nav aria-label="主選單">
+    <a href="#today">今天</a>
+    <a href="#learn">學習</a>
+    <a href="#practice">練習</a>
+    <a href="#look">看股票</a>
+    <a href="#plan">我的計畫</a>
+  </nav>
+  <p id="session" class="session"></p>
+</header>
+<div id="offline" class="notice bad" role="alert" hidden></div>
+<div id="errors" class="notice" role="status" hidden></div>
+<main id="main" tabindex="-1"><p class="loading">正在打開股伴…<span class="toolong">等了很久還是這樣的話，請按 F5 重新整理。</span></p></main>
+<footer>
+  <p>股伴會自動分析，也會教你怎麼買賣，但不會替你下單。真的買賣要在你自己的券商 App 裡做。估計都可能猜錯，買股票可能會賠錢。</p>
+</footer>
+<noscript>請打開瀏覽器的 JavaScript，股伴才能使用。</noscript>
+</body>
+</html>
