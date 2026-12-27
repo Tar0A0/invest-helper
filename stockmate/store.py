@@ -85,6 +85,10 @@ def earnings_deadline(quarter_end: str) -> str:
     return {"03": f"{year}-05-15", "06": f"{year}-08-14", "09": f"{year}-11-14"}.get(month, f"{year + 1}-03-31")
 
 
+class OldFileError(Exception):
+    """舊版資料庫存在但讀不到，例如舊版程式正在寫入。"""
+
+
 class Store:
     def __init__(self, path: str | Path, old: str | Path | None = None) -> None:
         self.path = Path(path)
@@ -92,31 +96,43 @@ class Store:
         with self.db() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
-        with self.db() as c:  # 帶入和「已帶入」的記號同時寫入，中途當機下次會重來
-            if not c.execute("SELECT 1 FROM synced WHERE key = 'import'").fetchone():
-                self._import(c, old)
-                c.execute("INSERT INTO synced VALUES ('import', ?)", (datetime.now(TAIPEI).isoformat(timespec="seconds"),))
+        self.import_pending = False  # True：舊檔正被別的程式使用，這次先不帶入，下次開啟再試
+        try:
+            with self.db() as c:  # 帶入和「已帶入」的記號同時寫入，中途當機下次會重來
+                if not c.execute("SELECT 1 FROM synced WHERE key = 'import'").fetchone():
+                    self._import(c, old)
+                    c.execute("INSERT OR IGNORE INTO synced VALUES ('import', ?)", (datetime.now(TAIPEI).isoformat(timespec="seconds"),))
+        except OldFileError as e:
+            self.import_pending = True
+            print(f"舊版的自選股與買進紀錄這次讀不到（{e}），下次開啟會再試一次", flush=True)
 
     @staticmethod
     def _import(c: sqlite3.Connection, path: str | Path | None) -> None:
         """帶入舊版 market.db 的自選股、買進價與預測紀錄；只讀，不會更動舊檔。"""
         def read(sql: str) -> list[tuple]:
-            if path is None or not Path(path).exists():
-                return []
+            try:
+                return [r for r in old.execute(sql) if SYMBOL.fullmatch(str(r[0]))]
+            except sqlite3.Error as e:
+                if "no such table" in str(e) or "not a database" in str(e):  # 只有這兩種才是真的沒有紀錄
+                    return []
+                raise
+
+        watchlist, holdings, predictions = [], [], []
+        if path is not None and Path(path).exists():
             try:
                 old = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=10)
                 try:
-                    return [r for r in old.execute(sql) if SYMBOL.fullmatch(str(r[0]))]
+                    old.execute("BEGIN")  # 三張表讀到同一個時間點
+                    watchlist = read("SELECT symbol, name FROM watchlist ORDER BY id")
+                    holdings = read("SELECT symbol, day, price, stop FROM holdings")
+                    predictions = read("SELECT symbol, day, days, close, low, high, due, actual FROM predictions")
                 finally:
                     old.close()
-            except sqlite3.Error:  # 舊檔壞掉或少了這張表，就當作沒有
-                return []
-
-        watchlist = read("SELECT symbol, name FROM watchlist ORDER BY id") or DEFAULT_WATCHLIST
-        c.executemany("INSERT OR IGNORE INTO watchlist (symbol, name) VALUES (?, ?)", watchlist)
-        c.executemany("INSERT OR IGNORE INTO holdings VALUES (?, ?, ?, ?)", read("SELECT symbol, day, price, stop FROM holdings"))
-        c.executemany("INSERT OR IGNORE INTO forecasts VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)",
-                      read("SELECT symbol, day, days, close, low, high, due, actual FROM predictions"))
+            except sqlite3.Error as e:
+                raise OldFileError(str(e)) from e
+        c.executemany("INSERT OR IGNORE INTO watchlist (symbol, name) VALUES (?, ?)", watchlist or DEFAULT_WATCHLIST)
+        c.executemany("INSERT OR IGNORE INTO holdings VALUES (?, ?, ?, ?)", holdings)
+        c.executemany("INSERT OR IGNORE INTO forecasts VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)", predictions)
 
     @contextmanager
     def db(self) -> Iterator[sqlite3.Connection]:
@@ -147,16 +163,23 @@ class Store:
                     c.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
             c.execute("INSERT OR REPLACE INTO synced VALUES (?, ?)", (f"history {symbol}", at))
 
+    @staticmethod
+    def _history(c: sqlite3.Connection, symbol: str) -> History:
+        def read(sql: str) -> list[tuple]:
+            return [tuple(r) for r in c.execute(f"{sql} WHERE symbol = ? ORDER BY day", (symbol,))]
+        return History(read("SELECT day, open, high, low, close, volume FROM bars"),
+                       dict(read("SELECT day, amount FROM dividends")), dict(read("SELECT day, ratio FROM splits")))
+
     def history(self, symbol: str) -> History:
         with self.db() as c:
-            def read(sql: str) -> list[tuple]:
-                return [tuple(r) for r in c.execute(f"{sql} WHERE symbol = ? ORDER BY day", (symbol,))]
-            return History(read("SELECT day, open, high, low, close, volume FROM bars"),
-                           dict(read("SELECT day, amount FROM dividends")), dict(read("SELECT day, ratio FROM splits")))
+            c.execute("BEGIN")  # 背景更新可能正好換掉整批股價，三張表要讀到同一批
+            return self._history(c, symbol)
 
     def inputs(self, symbol: str) -> Inputs:
-        history, market = self.history(symbol), self.history(INDEX)
         with self.db() as c:
+            c.execute("BEGIN")
+            history, market = self._history(c, symbol), self._history(c, INDEX)
+
             def read(columns: str, table: str) -> list[tuple]:
                 return [tuple(r) for r in c.execute(f"SELECT {columns} FROM {table} WHERE symbol = ? ORDER BY 1", (symbol,))]
             return Inputs(

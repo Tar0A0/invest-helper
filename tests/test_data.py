@@ -1,7 +1,10 @@
+import copy
 import sqlite3
 import tempfile
+import threading
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -9,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from stockmate import market, research, sources
 from stockmate.market import INDEX, TAIPEI
 from stockmate.sources import History
-from stockmate.store import Store, earnings_deadline, revenue_growth
+from stockmate.store import DEFAULT_WATCHLIST, Store, earnings_deadline, revenue_growth
 
 
 def at(text):
@@ -39,7 +42,7 @@ class MarketTest(unittest.TestCase):
         self.assertEqual(market.round_down_to_tick("0050.TW", 89.27), 89.25)
         self.assertEqual(market.price_limits("2603.TW", 187), (168.5, 205.5))  # 證交所公布的漲跌停價
         self.assertEqual(market.price_limits("2317.TW", 114), (103, 125))
-        self.assertEqual([market.sell_tax_rate(s) for s in ("2330.TW", "0050.TW", "00679B.TWO", INDEX)], [0.003, 0.001, 0, 0])
+        self.assertEqual([market.sell_tax_rate(s) for s in ("2330.TW", "0050.TW", "00679B.TWO", INDEX, "9105.TW", "910861.TW")], [0.003, 0.001, 0, 0, 0.001, 0.001])  # 91 開頭是存託憑證
         with patch.object(market, "datetime") as clock:
             for day, step in (("2027-07-04", 5), ("2027-07-05", 1)):
                 clock.now.return_value = at(f"{day}T10:00")
@@ -55,7 +58,7 @@ class FetchTest(unittest.TestCase):
         def broken(code):
             return HTTPError("https://x.example", code, "", {}, None)
         with patch.object(sources.time, "sleep"):
-            for error, calls in ((URLError("timed out"), 2), (broken(525), 2), (broken(403), 1), (broken(429), 1)):
+            for error, calls in ((URLError("timed out"), 2), (IncompleteRead(b"x", 10), 2), (broken(525), 2), (broken(403), 1), (broken(429), 1)):
                 with patch.object(sources, "urlopen", side_effect=error) as opened, self.assertRaises(OSError):
                     sources.fetch("https://x.example/")
                 self.assertEqual(opened.call_count, calls, error)
@@ -63,6 +66,17 @@ class FetchTest(unittest.TestCase):
     def test_blocked_page_is_a_network_error_not_an_unknown_symbol(self):
         with patch.object(sources, "fetch", return_value="<html>因為安全性考量</html>"), self.assertRaises(OSError):
             sources.fetch_history("2330.TW")
+
+    def test_unexpected_json_is_a_format_error(self):
+        fetches = [lambda: sources.fetch_history("2330.TW"), lambda: sources.fetch_quotes(["2330.TW"]), lambda: sources.fetch_official_month("8069.TWO", "2026-12"),
+                   lambda: sources.fetch_fundamentals("2330.TW"), lambda: sources.fetch_market_prices("2026-12-24"), lambda: sources.fetch_market_chips("2026-12-24"),
+                   lambda: sources.fetch_market_margin("2026-12-24"), lambda: sources.fetch_market_valuation("2026-12-24"), lambda: sources.fetch_events(2020, {"2330"}),
+                   sources.fetch_latest_revenue, sources.fetch_companies, sources.fetch_warnings, sources.fetch_exdates, lambda: sources.fetch_holidays(2026)]
+        for text in ("null", "1", '"x"', "[null]"):
+            with patch.object(sources, "fetch", return_value=text):
+                for n, call in enumerate(fetches):
+                    with self.subTest(text=text, n=n), self.assertRaises(RuntimeError):
+                        call()
 
     def test_unknown_symbol(self):
         with patch.object(sources, "fetch", side_effect=HTTPError("u", 404, "", {}, None)), self.assertRaises(ValueError):
@@ -106,9 +120,15 @@ class HistoryTest(unittest.TestCase):
             "events": {"dividends": {"x": {"date": t[0], "amount": 0.5}, "z": {"date": t[1], "amount": 2.1}}, "splits": {"y": {"date": t[1], "numerator": 1050.0, "denominator": 1000.0}}}}]}}
         got = sources.parse_history(payload)
         self.assertEqual(got.bars, [("2026-12-22", 10, 11, 9, 10.5, 100), ("2026-12-24", 12, 12.5, 11, 12, 7)])
-        self.assertEqual((got.dividends, got.splits), ({"2026-12-22": 0.5, "2026-12-24": 2.0}, {"2026-12-24": 1.05}))  # 23 日沒有交易，24 日才除權息；同一天配股又配息
+        self.assertEqual((got.dividends, got.splits), ({"2026-12-22": 0.5, "2026-12-23": 2.0}, {"2026-12-23": 1.05}))  # 23 日缺價也保留原日期，之後補官方價才會用對比例；同一天配股又配息
         with self.assertRaises(ValueError):
             sources.parse_history({"chart": {"error": {"description": "Not Found"}}})
+
+    def test_answer_without_daily_prices_never_replaces_saved_history(self):
+        meta = {"regularMarketTime": int(at("2026-12-24T13:30").timestamp()), "regularMarketPrice": 12}
+        for result in ({"meta": meta, "indicators": {"quote": [{}]}}, {"meta": {"symbol": "2330.TW"}}):
+            with patch.object(sources, "fetch_json", return_value={"chart": {"result": [result]}}), self.assertRaises(OSError):
+                sources.fetch_history("2330.TW")
 
     def test_impossible_one_day_price_is_dropped(self):
         def history(closes):
@@ -205,6 +225,29 @@ class MarketFilesTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sources.parse_market_chips("TWO", {"tables": [{"fields": ["代號"] * 24, "data": []}]})
 
+    def test_one_market_without_rows_is_not_published(self):
+        """證交所的檔案裡還有指數與合計表，那些有資料不代表個股已經公布。"""
+        def page(fields, *row):
+            return {"date": "20261224", "tables": [{"fields": fields, "data": [list(row)] if row else []}]}
+        quotes = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "成交股數", "成交金額(元)"]
+        tpex = {"dailyQuotes": page(quotes, "8069", "元太", "145", "+2", "145", "149", "141", "9", "1"), "highlight": page(["上漲家數", "下跌家數", "平盤家數", "漲停家數", "跌停家數"], *"11111"),
+                "indexSummary": page(["指數", "收市指數", "漲跌幅度(%)"], "紡織纖維類", "1", "1"), "margin": page(["代號", "資餘額"], "8069", "5")}
+        half = copy.deepcopy(self.prices)
+        half["tables"][3]["data"] = []
+        summary = page(["代號", "名稱", "今日餘額"])
+        summary["tables"].insert(0, {"fields": ["項目", "今日餘額"], "data": [["融資", "1"]]})
+        listed = page(["代號", "名稱", "今日餘額"], "2330", "台積電", "7")
+        def ask(twse, **changes):
+            pages = tpex | changes
+            return patch.multiple(sources, _twse=lambda *a, **k: twse, _tpex=lambda path, day, **k: next(p for name, p in pages.items() if name in path))
+        with ask(self.prices):
+            self.assertEqual([r[0] for r in sources.fetch_market_prices("2026-12-24")[0]], ["2330.TW", "2412.TW", "2603.TW", "8069.TWO"])
+        with ask(half):
+            self.assertEqual(sources.fetch_market_prices("2026-12-24"), ([], {}, []))
+        for twse, changes, expected in ((listed, {}, [("2330.TW", 7), ("8069.TWO", 5)]), (summary, {}, []), (listed, {"margin": page(["代號", "資餘額"], "合計", "5")}, [])):
+            with ask(twse, **changes):
+                self.assertEqual(sources.fetch_market_margin("2026-12-24"), expected)
+
     def test_chips_margin_valuation(self):
         t86 = {"fields": ["證券代號", "證券名稱", "外陸資買賣超股數(不含外資自營商)", "投信買賣超股數"], "data": [["2330", "台積電", "3,014,681", "-134,312"], ["03001P", "權證", "1", "1"]]}
         self.assertEqual(sources.parse_market_chips("TW", t86), [("2330.TW", 3_014_681, -134_312)])
@@ -279,6 +322,45 @@ class StoreTest(unittest.TestCase):
         store.rows("DELETE FROM watchlist")
         self.assertEqual(Store(self.dir / "new.db", old=old).rows("SELECT * FROM watchlist"), [])
 
+    def test_locked_old_file_is_imported_at_the_next_start(self):
+        old = self.dir / "market.db"
+        c = sqlite3.connect(old)
+        c.executescript("CREATE TABLE watchlist (id INTEGER PRIMARY KEY, symbol TEXT, name TEXT); INSERT INTO watchlist (symbol, name) VALUES ('4571.TW', '鈞興-KY'); BEGIN EXCLUSIVE;")
+        real = sqlite3.connect
+        with patch.object(sqlite3, "connect", side_effect=lambda *a, **k: real(*a, **k | {"timeout": 0.05})):
+            store = Store(self.dir / "new.db", old=old)  # 照樣能開啟
+        self.assertTrue(store.import_pending)
+        self.assertEqual((store.rows("SELECT * FROM watchlist"), store.rows("SELECT * FROM synced")), ([], []))
+        c.rollback()
+        c.close()
+        store = Store(self.dir / "new.db", old=old)  # 其他表本來就沒有，不算失敗
+        self.assertFalse(store.import_pending)
+        self.assertEqual([r["symbol"] for r in store.rows("SELECT symbol FROM watchlist")], ["4571.TW"])
+
+    def test_two_first_starts_at_the_same_time(self):
+        gate, real = threading.Barrier(2, timeout=5), Store._import
+        def together(*args):
+            try:
+                gate.wait(0.5)  # 兩邊都確認過「還沒帶入」才往下走
+            except threading.BrokenBarrierError:
+                pass
+            return real(*args)
+        Store(self.dir / "a.db").rows("DELETE FROM synced")
+        failed = []
+        def start():
+            try:
+                Store(self.dir / "a.db")
+            except Exception as e:
+                failed.append(e)
+        with patch.object(Store, "_import", side_effect=together):
+            threads = [threading.Thread(target=start) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(failed, [])
+        self.assertEqual(Store(self.dir / "a.db").rows("SELECT COUNT(*) AS n FROM watchlist"), [{"n": len(DEFAULT_WATCHLIST)}])
+
     def test_missing_or_broken_old_file_gives_the_default_watchlist(self):
         broken = self.dir / "broken.db"
         broken.write_bytes(b"not a database" * 100)
@@ -295,6 +377,30 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.history("0050.TW"), after)
         self.assertEqual(store.rows("SELECT at FROM synced WHERE key = 'history 0050.TW'"), [{"at": "y"}])
         self.assertEqual(store.history("2330.TW"), History([]))
+
+    def test_reading_while_history_is_replaced_never_mixes_old_and_new(self):
+        store = Store(self.dir / "a.db")
+        before, after = History([("2025-06-10", 4, 4, 4, 4, 1)]), History([("2025-06-10", 1, 1, 1, 1, 4)], {"2025-01-17": 1.0}, {"2025-06-11": 4.0})
+        real = sqlite3.connect
+        class Reader(sqlite3.Connection):
+            def execute(self, sql, *args):
+                got = super().execute(sql, *args)
+                if "FROM bars" in sql and not saved:  # 剛讀完股價，背景更新就把整批換掉
+                    rows = got.fetchall()
+                    saved.append(1)
+                    with patch.object(sqlite3, "connect", real):
+                        store.save_history("0050.TW", after, "y")
+                        store.save_history(INDEX, after, "y")
+                    return rows
+                return got
+        for read in (store.history, store.inputs):
+            store.save_history("0050.TW", before, "x")
+            store.save_history(INDEX, before, "x")
+            saved = []
+            with patch.object(sqlite3, "connect", side_effect=lambda *a, **k: real(*a, factory=Reader, **k)):
+                got = read("0050.TW")
+            self.assertEqual((got.bars, got.dividends, got.splits), (before.bars, {}, {}))
+            self.assertEqual(getattr(got, "market", before.bars), before.bars)
 
     def test_failed_write_changes_nothing(self):
         store = Store(self.dir / "a.db")
@@ -349,6 +455,57 @@ class ResearchTest(unittest.TestCase):
             self.assertEqual([b[4] for b in got.bars], [10, 9])
             self.assertEqual((got.dividends, got.chips["2016-12-02"], got.margin["2016-12-02"], len(got.market)), ({"2016-12-02": 1}, (7, 8), 9, 2))
             self.assertEqual(store.rows("SELECT COUNT(*) AS n FROM daily WHERE symbol = '9999.TW'"), [{"n": 0}])
+
+    def weekdays(self, first, last):
+        days = (date.fromisoformat(first) + timedelta(days=n) for n in range(60))
+        return [d.isoformat() for d in days if d.weekday() < 5 and d.isoformat() <= last]
+
+    def test_no_holes_after_an_interrupted_run_a_later_stock_or_a_late_file(self):
+        """已經在用的資料庫沒有「補齊到哪一天」的記號，要能從各檔的下載時間推回去。"""
+        closed, late = "2026-11-10", "2026-11-12"  # 颱風休市；法人資料晚公布
+        def finmind(kind, symbol, start):
+            return [] if kind == "revenue" else [(d, *{"prices": ("x", 10, 10, 10, 10, 1, 1, 0), "chips": (1, 1), "margin": (1,), "valuation": (1, 1, 1)}[kind])
+                                                 for d in self.weekdays("2026-11-02", (self.now - timedelta(days=1)).date().isoformat()) if d != closed]
+        def market_file(*values):
+            return lambda day: [] if day in (closed, self.missing) else [(s, *values) for s in ("2311.TW", "2603.TW", "2330.TW", "2317.TW", "0050.TW", "006208.TW")]
+        prices = market_file("n", 9, 9, 9, 9, 1, 1, 0.0)
+        with tempfile.TemporaryDirectory() as folder, patch.object(research, "print", create=True), patch.object(research.time, "sleep"), \
+                patch.object(research, "now", side_effect=lambda: self.now), patch.multiple(
+                    sources, fetch_finmind=finmind, fetch_events=lambda *a: [], fetch_latest_revenue=lambda: [], fetch_market_prices=lambda d: (prices(d) if d != self.missing else [("x", *"12345678")], {}, []),
+                    fetch_official_month=lambda s, month: [(d, 5, 5, 5, 5, 0) for d in self.weekdays("2026-11-02", (self.now - timedelta(days=1)).date().isoformat()) if d != closed and d[:7] == month],
+                    fetch_market_chips=market_file(1, 1), fetch_market_margin=market_file(1), fetch_market_valuation=market_file(1, 1, 1)):
+            store, self.missing = Store(Path(folder) / "research.db"), None
+            store.save_rows("universe", [(year, "2311.TW") for year in range(2017, 2027)])
+            self.now = at("2026-11-04T20:00")
+            research.download(store, [INDEX, "0050.TW", "006208.TW", "2330.TW"])  # 中斷，隔幾天才繼續
+            self.now, self.missing = at("2026-11-14T20:00"), late
+            store.save_rows("universe", [(2026, "2603.TW")])  # 後來才加入的股票
+            research.main(folder)
+            self.assertEqual(max(d for d in store.inputs("0050.TW").chips), "2026-11-11")  # 沒公布完整的那天之後先不補
+            self.now, self.missing = at("2026-11-19T20:00"), None
+            research.main(folder)
+            for symbol in (INDEX, "0050.TW", "2311.TW", "2603.TW"):
+                got = store.inputs(symbol)
+                expected = [d for d in self.weekdays("2026-11-02", "2026-11-18") if d != closed]
+                self.assertEqual([b[0] for b in got.bars], expected, symbol)
+                if symbol != INDEX:
+                    self.assertEqual((list(got.chips), list(got.margin)), (expected, expected), symbol)
+                if symbol not in (INDEX, "0050.TW"):
+                    self.assertEqual(list(got.valuation), expected, symbol)
+            with patch.object(sources, "fetch_market_prices") as asked:
+                research.main(folder)
+            self.assertEqual(asked.call_count, 0)  # 都補齊了就不再問
+
+    def test_new_year_universe_counts_only_the_sampled_days(self):
+        """去年入選的股票整個 12 月都有資料，全部加起來會讓它們永遠留在名單裡。"""
+        old, new = ([f"{first + n}.TW" for n in range(60)] for first in (2000, 3000))
+        with tempfile.TemporaryDirectory() as folder, patch.object(research, "print", create=True), patch.object(research, "now", return_value=at("2027-01-09T12:00")):
+            store = Store(Path(folder) / "research.db")
+            store.save_rows("universe", [(year, s) for year in range(2017, 2027) for s in old])
+            store.save_rows("daily", [(s, d, "n", 1, 1, 1, 1, 1, 100.0, 0.0) for s in old for d in self.weekdays("2026-12-01", "2026-12-31")])
+            with patch.object(sources, "fetch_market_prices", return_value=([(s, "n", 1, 1, 1, 1, 1, money, 0.0) for group, money in ((old, 100.0), (new, 300.0)) for s in group], {}, [])):
+                research.build_universe(store)
+            self.assertEqual({r["symbol"] for r in store.rows("SELECT symbol FROM universe WHERE year = 2027")}, set(new))
 
     def test_quota_waits_long_and_is_not_hammered(self):
         with patch.object(research, "print", create=True), patch.object(research.time, "sleep") as sleep:

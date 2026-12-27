@@ -56,7 +56,7 @@ def sell_tax_rate(symbol: str) -> float:
         return 0.0
     if is_etf(symbol):
         return 0.0 if symbol.split(".")[0].endswith("B") else 0.001  # 債券 ETF 停徵證交稅
-    return 0.003
+    return 0.001 if symbol.startswith("91") else 0.003  # 91 開頭是存託憑證（台財稅第 811672688 號函）
 
 
 def tick(symbol: str, price: float) -> float:

@@ -64,6 +64,7 @@ def build_universe(store: Store) -> None:
     years = [y for y in range(FIRST_YEAR, now().year + 1) if y not in known]
     if not years:
         return
+    sampled = []  # 已入選的股票整個 12 月都有資料，只能加總抽到的日子，不然名單會偏向它們
     for day in [date(year - 1, 12, d) for year in years for d in (5, 10, 15, 20, 26)] + [now().date() - timedelta(days=1)]:
         while f"market prices {day}" not in done(store):
             rows = patient(sources.fetch_market_prices, day.isoformat())[0] if day.weekday() < 5 else []
@@ -73,13 +74,15 @@ def build_universe(store: Store) -> None:
                 print(f"官方收盤 {day}：{len(rows)} 檔", flush=True)
             else:  # 週末或國定假日，改用前一天
                 day -= timedelta(days=1)
+        sampled.append(day.isoformat())
 
     listed: dict[str, str] = {}  # 同一家公司可能從上櫃轉上市，用最後出現的市場
     for r in store.rows("SELECT DISTINCT symbol, day FROM daily ORDER BY day"):
         code, _, market = r["symbol"].partition(".")
         listed[code] = market
     for year in years:
-        rows = store.rows("SELECT symbol, SUM(turnover) AS total FROM daily WHERE day LIKE ? GROUP BY symbol ORDER BY total DESC", (f"{year - 1}-12-%",))
+        days = sorted({d for d in sampled[:-1] if d.startswith(f"{year - 1}-12-")})
+        rows = store.rows(f"SELECT symbol, SUM(turnover) AS total FROM daily WHERE day IN ({', '.join('?' * len(days))}) GROUP BY symbol ORDER BY total DESC", days)
         codes = [c for c in (r["symbol"].split(".")[0] for r in rows) if re.fullmatch(r"[1-9]\d{3}", c) and not c.startswith("91")]
         store.save_rows("universe", [(year, f"{c}.{listed[c]}") for c in codes[:TOP]])
 
@@ -104,17 +107,31 @@ def download(store: Store, symbols: list[str]) -> None:
 
 def add_new_days(store: Store, symbols: list[str]) -> None:
     """上次之後的交易日，用整個市場的每日檔案補，不再問 FinMind。"""
-    last = store.rows("SELECT MAX(day) AS day FROM valuation")[0]["day"]  # 四種檔案最後才存本益比，它有就代表那天都補齊了
-    day, wanted = date.fromisoformat(last) + timedelta(days=1), set(symbols)
-    while day < now().date():
+    # 每檔下載時都有前一天為止的資料，所以從最早下載的那一天補起，中斷過或後來才加入的股票都不會缺日子
+    if done_to := store.rows("SELECT at FROM synced WHERE key = 'days complete'"):
+        first = date.fromisoformat(done_to[0]["at"]) + timedelta(days=1)
+    else:
+        first = date.fromisoformat(store.rows("SELECT MIN(at) AS at FROM synced WHERE key LIKE 'prices %'")[0]["at"][:10])
+    wanted, months = set(symbols), {}
+    for day in (first + timedelta(days=n) for n in range((now().date() - first).days)):
         text = day.isoformat()
-        if day.weekday() < 5 and (prices := patient(sources.fetch_market_prices, text)[0]):
-            index = [b for b in patient(sources.fetch_official_month, INDEX, text[:7]) if b[0] == text]
-            store.save_rows("daily", [(r[0], text, *r[1:]) for r in prices if r[0] in wanted] + [(INDEX, text, None, *b[1:], None, None) for b in index])
-            for table, fetch in (("chips", sources.fetch_market_chips), ("margin", sources.fetch_market_margin), ("valuation", sources.fetch_market_valuation)):
-                store.save_rows(table, [(r[0], text, *r[1:]) for r in patient(fetch, text) if r[0] in wanted])
-            print(f"補上 {day}", flush=True)
-        day += timedelta(days=1)
+        if text[:7] not in months:
+            months[text[:7]] = {b[0]: b for b in patient(sources.fetch_official_month, INDEX, text[:7])}
+            if not months[text[:7]]:  # 整個月都沒有大盤：這個月還沒開盤，或證交所這次沒給
+                break
+        if text not in months[text[:7]]:  # 休市；不記成已補齊，等後面有交易日補齊了才一起跨過
+            continue
+        files = {"daily": patient(sources.fetch_market_prices, text)[0]}
+        for table, fetch in (("chips", sources.fetch_market_chips), ("margin", sources.fetch_market_margin), ("valuation", sources.fetch_market_valuation)):
+            files[table] = patient(fetch, text)
+        if not all(files.values()):
+            print(f"{day} 的官方資料還沒公布完整，先補到前一天，之後重跑會接下去", flush=True)
+            break
+        for table, rows in files.items():
+            store.save_rows(table, [(r[0], text, *r[1:]) for r in rows if r[0] in wanted])
+        store.save_rows("daily", [(INDEX, text, None, *months[text[:7]][text][1:], None, None)])
+        store.save_rows("synced", [("days complete", text)])
+        print(f"補上 {day}", flush=True)
     store.save_rows("revenue", [r for r in patient(sources.fetch_latest_revenue) if r[0] in wanted])
 
 

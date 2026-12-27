@@ -11,9 +11,11 @@ import re
 import threading
 import time
 from bisect import bisect_left
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from http.client import HTTPException
+from typing import Any, Iterator
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -83,9 +85,11 @@ def fetch(url: str, *, timeout: float = 20.0) -> str:
         try:
             with urlopen(Request(url, headers=HEADERS), timeout=timeout) as resp:
                 return resp.read().decode("utf-8", "replace")
-        except OSError as e:  # 證交所偶爾單次逾時、櫃買中心偶爾回 5xx，重試一次即可
+        except (OSError, HTTPException) as e:  # 證交所偶爾單次逾時、櫃買中心偶爾回 5xx，重試一次即可
             if last or isinstance(e, HTTPError) and e.code < 500:
-                raise
+                if isinstance(e, OSError):
+                    raise
+                raise OSError(f"{host} 傳到一半就斷線") from e
             time.sleep(1)
     raise AssertionError
 
@@ -95,6 +99,15 @@ def fetch_json(url: str, **kwargs: Any) -> Any:
         return json.loads(fetch(url, **kwargs))
     except json.JSONDecodeError as e:  # 連線太密時證交所會回一頁 HTML
         raise OSError(f"{urlsplit(url).hostname} 沒有回傳資料，可能暫時擋住連線") from e
+
+
+@contextmanager
+def _shape() -> Iterator[None]:
+    """包住 fetch_*：對方回了合法但長相不對的 JSON 時，解析會撞到各種例外，統一成「格式改變」。"""
+    try:
+        yield
+    except (AttributeError, IndexError, KeyError, TypeError) as e:
+        raise RuntimeError(f"資料格式改變：{e!r}") from e
 
 
 # ---------------------------------------------------------------- 即時報價
@@ -120,6 +133,7 @@ def parse_quote(item: dict[str, Any]) -> Quote | None:
     )
 
 
+@_shape()
 def fetch_quotes(symbols: list[str]) -> dict[str, Quote]:
     channels = []
     for s in dict.fromkeys(symbols):
@@ -162,7 +176,7 @@ def _effective(day: str, bars: list[Bar]) -> str:
 
 def parse_history(payload: dict[str, Any]) -> History:
     """Yahoo 圖表 JSON → 日線（已還原分割）、現金股利、分割（含股票股利與減資）。"""
-    chart = payload.get("chart") or {}
+    chart = payload["chart"]
     if chart.get("error"):
         raise ValueError(f"Yahoo 沒有這檔的資料：{chart['error'].get('description')}")
     result = (chart.get("result") or [{}])[0]
@@ -180,13 +194,15 @@ def parse_history(payload: dict[str, Any]) -> History:
         o, h, l, c = (round(p, 4) for p in prices)  # type: ignore[arg-type]
         bars[day_of(ts)] = (day_of(ts), o, max(o, h, c), min(o, l, c), c, int(volume or 0))
 
-    # 日線陣列常比 meta 慢一天，用 meta 的收盤補上最後一根
     meta = result.get("meta") or {}
+    if meta and not bars:  # 只有最新報價、沒有日線；當成歷史會把存好的 10 年蓋掉
+        raise OSError("Yahoo 這次沒有給每日股價")
+    # 日線陣列常比 meta 慢一天，用 meta 的收盤補上最後一根
     ts, price = meta.get("regularMarketTime"), _num(meta.get("regularMarketPrice"))
     if ts and price:
         day, price = day_of(ts), round(price, 4)
         old = bars.get(day)
-        if old or not bars or day > max(bars):
+        if old or day > max(bars):
             first = old[1] if old else price
             high = max(x for x in (first, price, old and old[2], _num(meta.get("regularMarketDayHigh"))) if x)
             low = min(x for x in (first, price, old and old[3], _num(meta.get("regularMarketDayLow"))) if x)
@@ -195,15 +211,17 @@ def parse_history(payload: dict[str, Any]) -> History:
     # Yahoo 偶爾有一天的價格差 100 倍；漲跌限制是 10%，不可能一天漲跌超過一倍又回到原位
     kept = [b for i, b in enumerate(ordered)
             if not 0 < i < len(ordered) - 1 or min(ordered[i - 1][4], ordered[i + 1][4]) / 2 < b[4] < max(ordered[i - 1][4], ordered[i + 1][4]) * 2]
+    # 事件保留原本的日期：Yahoo 漏掉那天的股價時，之後會用官方價格補上
     events = result.get("events") or {}
-    splits = {_effective(day_of(e["date"]), kept): e["numerator"] / e["denominator"] for e in (events.get("splits") or {}).values()
+    splits = {day_of(e["date"]): e["numerator"] / e["denominator"] for e in (events.get("splits") or {}).values()
               if _num(e.get("numerator")) and _num(e.get("denominator"))}
     # 同一天又配股又配息時，Yahoo 給的是每 1 股舊股的現金（2026 年 4 筆都是），換算成每 1 股新股才和股價一致
-    dividends = {(day := _effective(day_of(e["date"]), kept)): round(e["amount"] / splits.get(day, 1.0), 6)
+    dividends = {(day := day_of(e["date"])): round(e["amount"] / splits.get(day, 1.0), 6)
                  for e in (events.get("dividends") or {}).values() if _num(e.get("amount"))}
     return History(kept, dividends, splits)
 
 
+@_shape()
 def fetch_history(symbol: str, years: int = 10) -> History:
     now = int(time.time())
     query = urlencode({"period1": now - int(years * 365.25 * 86400), "period2": now, "interval": "1d", "events": "div,splits"})
@@ -238,6 +256,7 @@ def parse_official_month(symbol: str, payload: dict[str, Any]) -> list[Bar]:
     return bars
 
 
+@_shape()
 def fetch_official_month(symbol: str, month: str) -> list[Bar]:
     """官方單月日成交（month 為 YYYY-MM），用來補 Yahoo 漏掉的交易日；價格沒有還原分割。"""
     code, _, market = symbol.partition(".")
@@ -299,6 +318,7 @@ FINMIND = {  # 種類: (資料集, 每列要存的內容)
 }
 
 
+@_shape()
 def fetch_finmind(kind: str, symbol: str, start: str = "2016-12-01") -> list[tuple]:
     dataset, parse = FINMIND[kind]
     return parse(_finmind(dataset, symbol, start))
@@ -402,6 +422,7 @@ def parse_sector_index(market: str, payload: dict[str, Any]) -> list[tuple]:
     return list(out.values())
 
 
+@_shape()
 def fetch_market_prices(day: str) -> tuple[list[tuple], dict[str, dict[str, int]], list[tuple]]:
     """（收盤行情, 漲跌家數, 類股指數）；上市與上櫃都公布了才回傳，否則是空的。"""
     twse = _twse("afterTrading/MI_INDEX", day, type="ALLBUT0999")
@@ -410,7 +431,10 @@ def fetch_market_prices(day: str) -> tuple[list[tuple], dict[str, dict[str, int]
     tpex = {name: _tpex(f"afterTrading/{name}", day) for name in ("dailyQuotes", "highlight", "indexSummary")}
     if not all(_published(p, day) for p in tpex.values()):
         return [], {}, []
-    return (parse_market_prices("TW", twse) + parse_market_prices("TWO", tpex["dailyQuotes"]),
+    listed, otc = parse_market_prices("TW", twse), parse_market_prices("TWO", tpex["dailyQuotes"])
+    if not listed or not otc:  # 指數表先出來，個股還沒有
+        return [], {}, []
+    return (listed + otc,
             {"TW": parse_breadth("TW", twse), "TWO": parse_breadth("TWO", tpex["highlight"])},
             parse_sector_index("TW", twse) + parse_sector_index("TWO", tpex["indexSummary"]))
 
@@ -442,18 +466,22 @@ def parse_market_valuation(market: str, payload: dict[str, Any]) -> list[tuple]:
 def _both(day: str, parse: Any, twse: dict[str, Any], tpex: Any) -> list[tuple]:
     if not _published(twse, day) or not _published(other := tpex(), day):
         return []
-    return parse("TW", twse) + parse("TWO", other)
+    listed, otc = parse("TW", twse), parse("TWO", other)
+    return listed + otc if listed and otc else []  # 只公布一個市場時，合計表可能已經有數字
 
 
+@_shape()
 def fetch_market_chips(day: str) -> list[tuple]:
     return _both(day, parse_market_chips, _twse("fund/T86", day, selectType="ALLBUT0999"),
                  lambda: _tpex("insti/dailyTrade", day, type="Daily", sect="EW"))
 
 
+@_shape()
 def fetch_market_margin(day: str) -> list[tuple]:
     return _both(day, parse_market_margin, _twse("marginTrading/MI_MARGN", day, selectType="ALL"), lambda: _tpex("margin/balance", day))
 
 
+@_shape()
 def fetch_market_valuation(day: str) -> list[tuple]:
     return _both(day, parse_market_valuation, _twse("afterTrading/BWIBBU_d", day, selectType="ALL"), lambda: _tpex("afterTrading/peQryDate", day))
 
@@ -482,6 +510,7 @@ def parse_tpex_reductions(payload: dict[str, Any]) -> list[Event]:
     return out
 
 
+@_shape()
 def fetch_events(year: int, codes: set[str]) -> list[Event]:
     """整個市場一年內的除權息、減資與分割。證交所的配股明細要一檔一檔查，只查 codes 裡的代號。"""
     first, last = f"{year}0101", f"{year}1231"
@@ -557,6 +586,7 @@ def parse_revenue(market: str, rows: list[dict[str, Any]]) -> list[tuple]:
     return out
 
 
+@_shape()
 def fetch_latest_revenue() -> list[tuple]:
     return parse_revenue("TW", _openapi("t187ap05_L")) + parse_revenue("TWO", _openapi("mopsfin_t187ap05_O"))
 
@@ -571,6 +601,7 @@ def parse_companies(market: str, companies: list[dict[str, Any]], funds: list[di
     return [(f"{code}.{market}", name, INDUSTRY.get(kind, "ETF" if kind == "ETF" else "其他"), market) for code, name, kind in rows if CODE.fullmatch(code)]
 
 
+@_shape()
 def fetch_companies() -> list[tuple[str, str, str, str]]:
     """（代號, 名稱, 產業, TW 上市或 TWO 上櫃），含 ETF。"""
     return (parse_companies("TW", _openapi("t187ap03_L"), _openapi("t187ap47_L"))
@@ -589,6 +620,7 @@ def parse_warnings(market: str, kind: str, payload: Any) -> list[tuple[str, str,
             for code, text, period in rows if CODE.fullmatch(code) and (days := _roc_dates(period))]
 
 
+@_shape()
 def fetch_warnings() -> list[tuple[str, str, str, str, str]]:
     twse = "https://www.twse.com.tw/rwd/zh/announcement/"
     return [row for market, kind, payload in (
@@ -612,6 +644,7 @@ def parse_exdates(market: str, payload: Any) -> list[tuple[str, str, str, float 
             for code, day, kind, cash, stock in rows if CODE.fullmatch(code) and (days := _roc_dates(day))]
 
 
+@_shape()
 def fetch_exdates() -> list[tuple[str, str, str, float | None, float | None]]:
     return (parse_exdates("TW", fetch_json("https://www.twse.com.tw/rwd/zh/exRight/TWT48U?response=json"))
             + parse_exdates("TWO", _openapi("tpex_exright_prepost")))
@@ -623,6 +656,7 @@ def parse_holidays(payload: dict[str, Any]) -> dict[str, str]:
             if re.fullmatch(r"\d{4}-\d\d-\d\d", day) and "開始交易" not in name and "最後交易" not in name}
 
 
+@_shape()
 def fetch_holidays(year: int) -> dict[str, str]:
     payload = _twse("holidaySchedule/holidaySchedule", f"{year}-01-01")
     if int(payload.get("queryYear") or 0) != year or not payload.get("data"):
