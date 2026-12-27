@@ -2,31 +2,27 @@
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a63c9">
 <title>股伴</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23fff'/%3E%3Crect width='32' height='9' fill='%232b46b8'/%3E%3Cpath d='M9 25V17M16 25v-5M23 25V13' stroke='%232b46b8' stroke-width='4'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230a63c9'/%3E%3Crect x='6' y='12' width='20' height='8' rx='4' fill='%23fff'/%3E%3Cpath d='M18 7v18' stroke='%2316243a' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
 <script type="module" src="app.js"></script>
 </head>
 <body>
 <a class="skip" href="#main">跳到內容</a>
 <header class="top">
-  <a class="brand" href="#today">股伴</a>
-  <nav aria-label="主選單">
-    <a href="#today">今天</a>
-    <a href="#learn">學習</a>
-    <a href="#practice">練習</a>
-    <a href="#look">看股票</a>
-    <a href="#plan">我的計畫</a>
-  </nav>
+  <a class="brand" href="#today"><svg viewBox="0 0 32 32" aria-hidden="true"><rect class="pill" x="3" y="11" width="26" height="10" rx="5"/><path class="pin" d="M19 5v22"/></svg>股伴</a>
+  <nav aria-label="主選單"></nav>
   <p id="session" class="session"></p>
+  <button type="button" id="ask-open" class="askopen" aria-expanded="false" aria-controls="ask">問 AI</button>
 </header>
 <div id="offline" class="notice bad" role="alert" hidden></div>
 <div id="errors" class="notice" role="status" hidden></div>
 <main id="main" tabindex="-1"><p class="loading">正在打開股伴…<span class="toolong">等了很久還是這樣的話，請按 F5 重新整理。</span></p></main>
-<footer>
-  <p>股伴會自動分析，也會教你怎麼買賣，但不會替你下單。真的買賣要在你自己的券商 App 裡做。估計都可能猜錯，買股票可能會賠錢。</p>
-</footer>
+<footer><p>股伴只分析和教學，不會替你下單。估計可能猜錯，買股票可能賠錢。</p></footer>
+<aside id="ask" class="ask" aria-label="問 AI" hidden></aside>
+<div id="toast" class="toast" role="status"></div>
 <noscript>請打開瀏覽器的 JavaScript，股伴才能使用。</noscript>
 </body>
 </html>

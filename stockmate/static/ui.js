@@ -1,4 +1,5 @@
 // 共用工具：建立畫面元素、數字格式、送出請求、原地更新。伺服器給的文字一律當純文字，不當 HTML。
+import { icon } from "./icons.js";
 
 export function h(tag, props, ...kids) {
   const node = document.createElement(tag);
@@ -87,7 +88,7 @@ export async function api(path, body, timeout = 20000) {
 let sending = 0;
 export const isSending = () => sending > 0;
 
-// 所有會送出請求的按鈕都走這裡：送出時鎖住，成功、失敗、逾時都一定會打開，結果寫在按鈕旁邊
+// 所有會送出請求的按鈕都走這裡：送出時鎖住，成功、失敗、逾時都一定會打開。成功跳出提示，失敗寫在按鈕旁邊
 export async function run(button, message, work, busyText = "請稍等…") {
   if (button.disabled) return;
   const label = [...button.childNodes];
@@ -97,7 +98,8 @@ export async function run(button, message, work, busyText = "請稍等…") {
   button.replaceChildren(busyText);
   say(message, "");
   try {
-    say(message, (await work()) || "");
+    const text = await work();
+    if (text) toast(text);
   } catch (error) {
     say(message, error.message, true);
   } finally {
@@ -113,6 +115,15 @@ export function say(message, text, bad = false) {
   message.classList.toggle("bad", bad);
 }
 
+let hiding;
+export function toast(text) {
+  const box = document.getElementById("toast");
+  box.textContent = text;
+  box.classList.add("on");
+  clearTimeout(hiding);
+  hiding = setTimeout(() => box.classList.remove("on"), 3000 + text.length * 120);
+}
+
 export const messageLine = () => h("p", { class: "say", role: "status" });
 
 export function action(label, work, { kind = "", busy } = {}) {
@@ -126,8 +137,9 @@ export function action(label, work, { kind = "", busy } = {}) {
 const FOCUSABLE = "a[href],button,input,summary,[tabindex]";
 
 function swap(old, fresh) {
-  const open = new Set([...old.querySelectorAll("details[open] > summary")].map((s) => s.textContent));
-  fresh.querySelectorAll("details > summary").forEach((s) => { if (open.has(s.textContent)) s.parentNode.open = true; });
+  const name = (s) => s.parentNode.dataset.key || s.textContent; // 標題裡有報價的，用 data-key 認
+  const open = new Set([...old.querySelectorAll("details[open] > summary")].map(name));
+  fresh.querySelectorAll("details > summary").forEach((s) => { if (open.has(name(s))) s.parentNode.open = true; });
   const at = [...old.querySelectorAll(FOCUSABLE)].indexOf(document.activeElement);
   old.replaceWith(fresh);
   if (at >= 0) fresh.querySelectorAll(FOCUSABLE)[at]?.focus({ preventScroll: true });
@@ -145,6 +157,21 @@ export function part(build) {
     return (node = fresh);
   };
 }
+
+// ------------------------------------------------------------ 共用的小零件
+
+// 一排單選按鈕（看多久、買或賣、哪個市場）
+export const choices = (legend, name, options, value, change, extra = "") => h("fieldset", { class: `choices ${extra}` }, h("legend", { class: extra.includes("bare") ? "sr" : null }, legend),
+  options.map(([v, text]) => h("label", {}, h("input", { type: "radio", name, value: v, checked: String(v) === String(value), onchange: () => change(v) }), h("span", {}, text))));
+
+// 數字框加上 − 和 ＋。next(現在的數字, 方向) 回傳下一個數字
+export function counter(input, what, next) {
+  const press = (way) => { const v = next(digitsOf(input.value) || 0, way); input.value = v; input.dispatchEvent(new Event("input")); };
+  return h("div", { class: "counter" }, h("button", { type: "button", class: "quiet", "aria-label": `${what}少一點`, onclick: () => press(-1) }, icon("minus")), input,
+    h("button", { type: "button", class: "quiet", "aria-label": `${what}多一點`, onclick: () => press(1) }, icon("plus")));
+}
+
+export const why = (title, ...body) => h("details", { class: "why" }, h("summary", {}, title), ...body);
 
 // ------------------------------------------------------------ 找股票的輸入框（看股票與練習共用）
 
@@ -164,7 +191,7 @@ export function finder(label, pick) {
     found = result;
     list.replaceChildren(...found.map((s) => h("li", {}, h("button", { type: "button", class: "row", onclick: () => pick(s) },
       h("b", {}, s.name), h("span", {}, code(s.symbol)), h("small", {}, s.industry)))));
-    say(message, found.length ? `找到 ${found.length} 檔，點一檔打開。` : `找不到「${q}」。換公司名稱裡的兩個字，或四位數代號試試看。`);
+    say(message, found.length ? `找到 ${found.length} 檔` : `找不到「${q}」。換公司名稱裡的兩個字，或四位數代號試試看。`);
   }
   input.addEventListener("input", () => {
     clearTimeout(timer);
@@ -172,8 +199,7 @@ export function finder(label, pick) {
   });
   const form = h("form", { class: "finder", role: "search", onsubmit: (event) => {
     event.preventDefault();
-    let text;
-    run(button, message, async () => { await search(); text = message.textContent; if (found.length === 1) pick(found[0]); return text; }, "找…");
+    run(button, message, async () => { await search(); if (found.length === 1) pick(found[0]); }, "找…");
   } }, h("label", { for: "find" }, label), h("div", { class: "field" }, input, button), message, list);
   return form;
 }

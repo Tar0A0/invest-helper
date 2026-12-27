@@ -1,5 +1,5 @@
 // 圖：漲跌家數、估計範圍、折線、K 線。紅漲綠跌，而且一定另外有箭頭、正負號或文字。
-import { h, move, num, pct, svg, when } from "./ui.js";
+import { choices, h, memo, num, pct, svg, when } from "./ui.js";
 
 // ------------------------------------------------------------ 100 個箭頭：所有公司縮成 100 家
 
@@ -17,32 +17,53 @@ export function arrows(counts, columns, rows) {
   return { node, n };
 }
 
-// ------------------------------------------------------------ 估計範圍：先看到範圍，再看到中間的數字
+// ------------------------------------------------------------ 估計範圍：股伴的招牌圖
+// 中間的直線是「現在」，左邊跌、右邊漲。同一份清單用同一把尺，所以長度可以直接比。
 
 // 估計的價錢不寫到小數點後面，免得看起來很準
 export const rough = (v) => num(v, v >= 100 ? 0 : 1);
 export const widest = (estimates) => Math.max(5, ...estimates.filter(Boolean).flatMap((e) => [Math.abs(e.low_pct), Math.abs(e.high_pct)]));
 
-export function range(e, max) {
-  const at = (v) => 50 + (Math.max(-max, Math.min(max, v)) / max) * 36; // 兩邊各留 14% 寫數字
+export function range(e, max, big = false) {
+  const at = (v) => 50 + (Math.max(-max, Math.min(max, v)) / max) * 34; // 兩邊各留 16% 寫數字
   const bar = (kind, from, to) => {
     const node = h("i", { class: kind });
     node.style.left = `${at(from)}%`;
     node.style.width = `${at(to) - at(from)}%`;
     return node;
   };
-  const label = (cls, v) => { const node = h("b", { class: cls }, pct(v, 0)); node.style.left = `${at(v)}%`; return node; };
-  const middle = h("i", { class: "middle" });
-  middle.style.left = `${at(e.est_pct)}%`;
-  return h("div", { class: "range", role: "img", "aria-label": `8 成機會落在 ${pct(e.low_pct, 0)} 到 ${pct(e.high_pct, 0)} 之間，估計值是 ${pct(e.est_pct)}` },
-    h("i", { class: "zero" }),
+  const put = (tag, cls, v, ...kids) => { const node = h(tag, { class: cls }, ...kids); node.style.left = `${at(v)}%`; return node; };
+  return h("div", { class: big ? "range big" : "range", role: "img", "aria-label": `可能的範圍是 ${pct(e.low_pct, 0)} 到 ${pct(e.high_pct, 0)}，估計值是 ${pct(e.est_pct)}` },
     e.low_pct < 0 && bar("down", e.low_pct, Math.min(0, e.high_pct)),
     e.high_pct > 0 && bar("up", Math.max(0, e.low_pct), e.high_pct),
-    middle, label("low", e.low_pct), label("high", e.high_pct));
+    h("i", { class: "zero" }), put("i", "pin", e.est_pct),
+    put("b", "low", e.low_pct, pct(e.low_pct, 0), big && e.low != null && h("small", {}, `${rough(e.low)} 元`)),
+    put("b", "high", e.high_pct, pct(e.high_pct, 0), big && e.high != null && h("small", {}, `${rough(e.high)} 元`)));
 }
 
-export const howToRead = "長條是 8 成機會會落在的範圍，黑線是估計的漲跌。大約 5 次有 1 次會跑到長條外面。";
-export const estimateText = (e) => h("p", { class: "estimate" }, h("span", {}, "上漲機會 ", h("b", {}, `${num(e.up_pct, 0)}%`)), h("span", {}, "估計 ", move(e.est_pct)));
+export const chance = (e) => h("span", { class: "chance" }, h("b", {}, `${num(e.up_pct, 0)}%`), h("small", {}, "上漲機會"));
+
+// 真的落在長條裡的次數，一律用測出來的數字，不寫死
+export const hitTimes = (a) => (a?.hit_pct == null ? null : num(a.hit_pct / 10, 0));
+
+// 第一次看到時打開，之後收起來，隨時可以再看
+export function rangeGuide(accuracy) {
+  const hits = hitTimes(accuracy);
+  const first = !memo.get("range-seen");
+  memo.set("range-seen", true);
+  return h("details", { class: "why guide", "data-key": "guide", open: first }, h("summary", {}, "這條怎麼看？"),
+    h("div", { class: "guidebody" }, range({ low_pct: -9, high_pct: 13, est_pct: 2 }, 13, true),
+      h("ul", {}, h("li", {}, h("i", { class: "key-zero" }), h("b", {}, "細線"), "現在的價錢"), h("li", {}, h("i", { class: "key-bar" }), h("b", {}, "長條"), hits == null ? "可能漲跌到哪裡。越長越難猜" : `可能漲跌到哪裡。過去 10 次有 ${hits} 次落在裡面`), h("li", {}, h("i", { class: "key-pin" }), h("b", {}, "粗針"), "股伴的估計"))));
+}
+
+// 最近的股價畫成一條小線
+export function spark(closes, width = 92, height = 32, label = "") {
+  if (!(closes?.length > 1)) return h("span", { class: "spark" });
+  const low = Math.min(...closes), high = Math.max(...closes), last = closes.length - 1;
+  const x = (i) => 3 + (i / last) * (width - 9), y = (v) => height - 4 - ((v - low) / (high - low || 1)) * (height - 8);
+  return svg("svg", { class: `spark ${closes[last] >= closes[0] ? "up" : "down"}`, viewBox: `0 0 ${width} ${height}`, ...(label ? { role: "img", "aria-label": label } : { "aria-hidden": "true" }) },
+    svg("path", { d: closes.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join("") }), svg("circle", { cx: x(last), cy: y(closes[last]), r: height > 60 ? 4.5 : 3 }));
+}
 
 // ------------------------------------------------------------ 座標圖共用：滑鼠、手指、左右鍵都能看每一天
 
@@ -147,7 +168,7 @@ export function lines(label, curve, series, legend = true) {
   return h("figure", { class: "chart" },
     legend && h("figcaption", { class: "legend" }, series.map((s) => h("span", {}, h("i", { class: `key ${s.key}` }), s.name))),
     chart,
-    h("details", {}, h("summary", {}, "用表格看數字"), h("div", { class: "scroll", tabindex: "0", role: "group", "aria-label": `${label}的表格` },
+    h("details", { class: "why" }, h("summary", {}, "用表格看數字"), h("div", { class: "scroll", tabindex: "0", role: "group", "aria-label": `${label}的表格` },
       h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "日期"), series.map((s) => h("th", { scope: "col" }, s.name)))),
         h("tbody", {}, sample.map((r) => h("tr", {}, h("th", { scope: "row" }, when(r[0])), series.map((s) => h("td", {}, pct(r[s.index]))))))))));
 }
@@ -167,7 +188,7 @@ export function candles(name, bars, forecast) {
     const lows = [...seen.map((b) => b[3]), ...averages, ...ahead.map((e) => e.low)], highs = [...seen.map((b) => b[2]), ...averages, ...ahead.map((e) => e.high)];
     const low = Math.min(...lows), high = Math.max(...highs), pad = (high - low || 1) * 0.05;
     return plot({
-      label: `${name}的 K 線圖`, count: slots, height: 340, left: 62, right: () => 14,
+      label: `${name}的 K 線圖`, count: slots, height: 320, left: 62, right: () => 14,
       describe(i) {
         if (i < seen.length) {
           const [day, o, hi, lo, c, v] = seen[i], before = seen[i - 1]?.[4];
@@ -175,7 +196,7 @@ export function candles(name, bars, forecast) {
             { value: `${num(lo)} 到 ${num(hi)}`, name: "當天範圍" }, { value: num(v / 1000, 0), name: "張成交" }];
         }
         const e = ahead.reduce((a, b) => (Math.abs(place(b.days) - i) < Math.abs(place(a.days) - i) ? b : a));
-        return [{ value: `${{ 5: "一週", 20: "一個月", 60: "三個月" }[e.days]}後（估計）` }, { value: `${rough(e.low)} 到 ${rough(e.high)} 元`, name: "8 成機會" }];
+        return [{ value: `${{ 5: "一週", 20: "一個月", 60: "三個月" }[e.days]}後（估計）` }, { value: `${rough(e.low)} 到 ${rough(e.high)} 元`, name: "可能的範圍" }];
       },
       draw({ x, left, top, bottom, plotWidth }) {
         const y = (v) => bottom - ((v - (low - pad)) / (high - low + 2 * pad)) * (bottom - top);
@@ -198,13 +219,12 @@ export function candles(name, bars, forecast) {
       },
     });
   }
-  const group = h("fieldset", { class: "choices small" }, h("legend", { class: "sr" }, "K 線圖要看多長"), spans.map(([n, text]) =>
-    h("label", {}, h("input", { type: "radio", name: "span", value: n, checked: n === 60, onchange: () => holder.replaceChildren(build(n)) }), h("span", {}, text))));
+  const group = choices("K 線圖要看多長", "span", spans, 60, (n) => holder.replaceChildren(build(n)), "bare");
   holder.append(build(60));
   return h("figure", { class: "chart" }, group,
     h("figcaption", { class: "legend" },
-      h("span", {}, h("i", { class: "box up" }), "空心紅色：那天收盤比開盤高"), h("span", {}, h("i", { class: "box down" }), "實心綠色：收盤比開盤低"),
+      h("span", {}, h("i", { class: "box up" }), "空心紅：收盤比開盤高"), h("span", {}, h("i", { class: "box down" }), "實心綠：收盤比開盤低"),
       h("span", {}, h("i", { class: "key ma20" }), "20 天平均價"), h("span", {}, h("i", { class: "key ma60" }), "60 天平均價"),
-      ahead.length ? h("span", {}, h("i", { class: "box cone" }), "之後 8 成機會的範圍") : null),
+      ahead.length ? h("span", {}, h("i", { class: "box cone" }), "之後可能的範圍") : null),
     holder);
 }

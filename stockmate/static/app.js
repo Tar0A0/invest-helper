@@ -5,8 +5,12 @@ import * as learn from "./learn.js";
 import * as practice from "./practice.js";
 import * as look from "./look.js";
 import * as plan from "./plan.js";
+import { asking, setStock } from "./ask.js";
+import { icon } from "./icons.js";
 
 const PAGES = { today, learn, practice, look, plan };
+const NAMES = { today: "今天", learn: "學習", practice: "練習", look: "看股票", plan: "我的計畫" };
+document.querySelector("nav").append(...Object.entries(NAMES).map(([key, name]) => h("a", { href: `#${key}` }, icon(key), h("span", {}, name))));
 const main = document.getElementById("main");
 let turn = 0, page = null, live = null, version = null, timer = null, polling = false;
 
@@ -16,22 +20,25 @@ async function open(first = false) {
   const [name, ...rest] = decodeURIComponent(location.hash.slice(1)).split("/");
   const key = PAGES[name] ? name : "today", arg = rest.join("/"), mine = ++turn;
   page?.leave?.();
+  document.getElementById("toast").classList.remove("on");
   page = null;
   document.body.dataset.page = key;
   document.querySelectorAll("nav a").forEach((a) => (a.hash === `#${key}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   const loading = h("p", { class: "loading", role: "status" });
-  const early = setTimeout(() => { loading.textContent = "正在打開…"; main.replaceChildren(loading); }, first ? 0 : 200);
+  const early = setTimeout(() => { loading.textContent = "正在打開…"; main.replaceChildren(h("div", { class: "page skeleton" }, loading, h("i", {}), h("i", {}), h("i", {}))); }, first ? 0 : 200);
   const late = setTimeout(() => { loading.textContent = key === "look" && arg ? "還在抓資料。第一次看一檔股票，要先下載 10 年的股價，會久一點。" : "還在等股伴回答…"; }, 3000);
   try {
     const next = await PAGES[key].open(arg, getLive);
     if (mine !== turn) { next.leave?.(); return; }
     page = next;
+    setStock(page.stock || null);
     main.replaceChildren(page.node);
+    enter(page.node);
     page.ready?.();
   } catch (error) {
     if (mine !== turn) return;
     const again = h("button", { type: "button", onclick: () => open() }, "再試一次");
-    main.replaceChildren(h("section", { class: "sheet stop", role: "alert" }, h("h1", { tabindex: "-1" }, "這一頁打不開"), h("p", {}, error.message), again));
+    main.replaceChildren(h("section", { class: "stop", role: "alert" }, icon("care"), h("h1", { tabindex: "-1" }, "這一頁打不開"), h("p", {}, error.message), again));
   } finally {
     clearTimeout(early);
     clearTimeout(late);
@@ -43,10 +50,16 @@ async function open(first = false) {
   title?.focus({ preventScroll: true });
 }
 
+// 範圍條第一次出現時從「現在」往兩邊長出來；之後自動更新不再動
+function enter(node) {
+  node.classList.add("enter");
+  setTimeout(() => node.classList.remove("enter"), 1400);
+}
+
 // 正在打字、送出或問 AI 時不重新整理
 function occupied() {
   const typed = [...main.querySelectorAll("input[type=text],textarea")].some((box) => box.value !== box.defaultValue);
-  return typed || isSending() || page?.busy?.() || main.querySelector("input:focus,textarea:focus");
+  return typed || isSending() || asking() || document.getElementById("question").value || page?.busy?.() || main.querySelector("input:focus,textarea:focus");
 }
 
 function show(next, stampChanged) {
