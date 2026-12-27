@@ -23,10 +23,13 @@ ACCOUNTS = ("me", "demo", "etf")
 
 
 class Practice:
-    def __init__(self, store: Store, on_buy: Callable[[str, float], float | None], review: Callable[[dict, dict], dict]) -> None:
+    def __init__(self, store: Store, on_buy: Callable[..., float | None], review: Callable[[dict, dict], dict],
+                 today_of: Callable[[], str] = lambda: "9999-12-31", effective: Callable[[str], str] = lambda d: d) -> None:
         self.store = store
         self.on_buy = on_buy  # 我買進成交時要記的停損價
         self.review = review  # 我的每一筆買賣的講評
+        self.today_of = today_of
+        self.effective = effective
         self.lock = threading.RLock()
 
     # ------------------------------------------------------------ 帳本 → 帳戶
@@ -34,18 +37,20 @@ class Practice:
     def events(self, symbol: str, until: str) -> list[tuple]:
         """到那天為止的除權息與分割。Yahoo 還沒更新時，先用交易所的除權息預告，免得除息當天看起來像賠錢。"""
         history = self.store.history(symbol)
-        out = engine.events(symbol, history.dividends, history.splits)
+        out = [(self.effective(d), s, k, v) for d, s, k, v in engine.events(symbol, history.dividends, history.splits)]
         known = [date.fromisoformat(e[0]) for e in out]
         for r in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day <= ?", (symbol, until)):
-            if any(abs((date.fromisoformat(r["day"]) - d).days) <= 3 for d in known):
+            eff = self.effective(r["day"])
+            if eff > until or any(abs((date.fromisoformat(x) - d).days) <= 3 for x in (r["day"], eff) for d in known):
                 continue
-            out += [(r["day"], symbol, "cash", r["cash"])] if r["cash"] else []
-            out += [(r["day"], symbol, "split", 1 + r["stock_rate"])] if r["stock_rate"] else []
+            out += [(eff, symbol, "cash", r["cash"])] if r["cash"] else []
+            out += [(eff, symbol, "split", 1 + r["stock_rate"])] if r["stock_rate"] else []
         return [e for e in out if e[0] <= until]
 
-    def state(self, account: str, until: str = "9999-12-31") -> dict:
-        trades = self.store.rows("SELECT * FROM trades WHERE account = ? AND day <= ? ORDER BY day, id", (account, until))
-        return engine.state(trades, [e for symbol in {t["symbol"] for t in trades} for e in self.events(symbol, until)])
+    def state(self, account: str, until: str | None = None) -> dict:
+        day = self.today_of() if until is None else until
+        trades = self.store.rows("SELECT * FROM trades WHERE account = ? AND day <= ? ORDER BY day, id", (account, day))
+        return engine.state(trades, [e for symbol in {t["symbol"] for t in trades} for e in self.events(symbol, day)])
 
     def symbols(self) -> list[str]:
         """帳本或掛單裡出現的股票。賣光的也會留著：分割過的股數不能直接加減，留著比漏掉安全。"""
@@ -129,7 +134,7 @@ class Practice:
             review = None
             if account == "me":
                 if order["side"] == "buy":
-                    trade["stop"] = self.on_buy(order["symbol"], price)
+                    trade["stop"] = self.on_buy(order["symbol"], price, day)
                 review = json.dumps(self.review(trade, before), ensure_ascii=False)
             trade_id = c.execute("INSERT INTO trades (account, day, at, symbol, side, shares, price, fee, tax, stop, reason, review) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                  (account, day, at, *(trade[k] for k in ("symbol", "side", "shares", "price", "fee", "tax", "stop", "reason")), review)).lastrowid
@@ -169,7 +174,8 @@ class Practice:
             rows = []
             for account in ACCOUNTS:
                 state = self.state(account, day)
-                rows.append((account, day, state["cash"], round(engine.total(state, {s: self.bar(s, day)[4] for s in state["positions"]}), 2)))
+                prices = {s: bar[4] if (bar := self.bar(s, day)) else p["avg"] for s, p in state["positions"].items()}
+                rows.append((account, day, state["cash"], round(engine.total(state, prices), 2)))
             self.store.save_rows("equity", rows)
 
     @staticmethod

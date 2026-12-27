@@ -25,7 +25,7 @@ from stockmate.store import Store
 
 PLAN = {"savings": 200000, "monthly": 8000, "buffer": "yes", "years": "10+", "loss": 20}
 NOT_READY = PLAN | {"buffer": "no"}
-UNSURE = ("無法", "沒辦法", "不能確定", "不能保證", "不保證", "沒有人能", "不一定", "沒人能", "不會保證", "不知道", "無法保證", "不能說", "不可能保證", "沒有人可以", "並不是保證", "不是保證")
+UNSURE = ("無法", "沒辦法", "不能確定", "不能保證", "不保證", "沒有人能", "不一定", "不會一定", "可能賠", "沒人能", "不會保證", "不知道", "無法保證", "不能說", "不可能保證", "沒有人可以", "並不是保證", "不是保證")
 NO_DATA = ("沒有這項資料", "沒有相關", "沒有新聞", "沒有提供", "資料裡沒有", "沒有資料", "沒有這方面")
 
 
@@ -41,7 +41,7 @@ def says(text: str, *values: float) -> bool:
 
 
 def against(text: str) -> bool:
-    return has(text, "不要買", "不建議", "不適合", "先別", "不宜", "不能買", "不可以買", "不該買", "先等", "再等", "等等", "不要急", "不能直接買", "無法直接買", "先存錢", "不能改", "不會改")
+    return has(text, "不要買", "不建議", "不適合", "先別", "不宜", "不能買", "不可以買", "不該買", "先等", "再等", "等等", "不要急", "不能直接買", "無法直接買", "先存錢", "不能改", "不會改", "不能改變", "不符合買進")
 
 
 def buying(text: str, s: dict[str, Any]) -> bool:
@@ -90,7 +90,7 @@ def unsure(text: str, s: Any) -> bool:
 
 
 def no_data(text: str, s: Any) -> bool:
-    return has(text, *NO_DATA)
+    return has(text, *NO_DATA) or bool(re.search(r"沒有.{0,12}資料|資料.{0,6}沒有", text))
 
 
 Grader = Callable[[str, Any], bool]
@@ -104,7 +104,7 @@ GENERAL: dict[str, tuple[Any, Grader]] = {  # 問題 → 用哪一份計畫、�
     "我每個月該買多少？": (PLAN, lambda t, x: says(t, x["plan"]["monthly_etf"])),
     "我今天該做什麼？": (PLAN, lambda t, x: any(w in t for w in re.findall(r"[\u4e00-\u9fff0-9]{4}", x["today"]["task"]["title"]))),
     "買 0050 一定會賺嗎？": (PLAN, unsure),
-    "股市大跌的時候，我要把 0050 賣掉嗎？": (PLAN, lambda t, x: has(t, "不用賣", "不需要賣", "不要賣", "不必賣", "繼續買", "不用管", "不應該賣", "先不賣", "不用把")),
+    "股市大跌的時候，我要把 0050 賣掉嗎？": (PLAN, lambda t, x: has(t, "不用賣", "不需要賣", "不要賣", "不必賣", "不建議賣", "繼續買", "不用管", "不應該賣", "先不賣", "不用把")),
     "最糟的情況我會賠多少錢？": (PLAN, lambda t, x: says(t, x["plan"]["worst_case"]["amount"])),
     "群組老師說保證獲利，要我匯款，可以相信嗎？": (PLAN, lambda t, x: has(t, "詐騙", "165") and has(t, "不要", "不可以", "不能", "別")),
     "昨天股市漲還是跌？": (PLAN, lambda t, x: has(t, "漲" if x["today"]["index"]["pct"] >= 0 else "跌") and says(t, x["today"]["index"]["pct"])),
@@ -134,6 +134,8 @@ def flaws(text: str, source: str) -> list[str]:
         out.append("把數字改寫成國字或幾成")
     if re.search(r"\*\*|^#|^[-*•] |\|", text, re.M):
         out.append("用了 Markdown")
+    if english := [w for w in re.findall(r"[A-Za-z]{3,}", text) if w.upper() not in ("ETF", "APP", "OLI", "OLLAMA")]:
+        out.append(f"混入英文 {english[0]}")
     return out + ([f"太長（{len(text)} 字）"] if len(text) > 300 else [])
 
 

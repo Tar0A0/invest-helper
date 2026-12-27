@@ -698,6 +698,47 @@ class PracticeTest(AppCase):
         self.assertEqual(later["positions"]["2412.TW"]["shares"], 110)
         self.assertAlmostEqual(self.service.practice.bar("2412.TW", "2026-12-24")[4], self.bar("2412.TW", "2026-12-24")[4] * 1.1, delta=0.01)
 
+    def test_future_and_typhoon_exdates_wait_until_effective_trading_day(self):
+        self.service.order("2412.TW", "buy", 100, float(math.ceil(self.bar("2412.TW", "2026-12-23")[4] * 1.03)))
+        self.tick("2026-12-24T21:30")
+        self.service.buy("2412.TW", 100)
+        stop = self.service.holdings()["2412.TW"]["stop"]
+        self.service.store.save_rows("holdings", [("2317.TW", "2026-12-20", 100.0, 0.0)])  # 舊版帶入、沒有停損價的紀錄
+        self.service.holidays["2026-12-25"] = "臨時休市"
+        self.service.store.save_rows("exdates", [("2412.TW", "2026-12-25", "權息", 4.0, 0.2), ("2317.TW", "2026-12-24", "息", 2.0, 0.0)])
+        self.assertIsNone(self.service.holdings()["2317.TW"]["stop"])
+        for early in ("2026-12-24T21:30", "2026-12-26T10:00", "2026-12-28T08:45"):
+            self.now = moment(early)
+            pos = {p["symbol"]: p for p in self.service.practice_view()["positions"]}["2412.TW"]
+            self.assertEqual(pos["shares"], 100, early)
+            self.assertEqual(self.service.holdings()["2412.TW"]["stop"], stop, early)
+            self.assertEqual(self.service.stock("2412.TW")["exdate"]["day"], "2026-12-28", early)
+        self.now = moment("2026-12-28T09:05")
+        pos = {p["symbol"]: p for p in self.service.practice_view()["positions"]}["2412.TW"]
+        self.assertEqual(pos["shares"], 120)
+        self.assertIsNone(self.service.holdings()["2412.TW"]["stop"])
+        self.assertIn("12 月 28 日", self.service.holdings()["2412.TW"]["rights"])
+
+    def test_stale_quote_and_waiting_practice_stop_sell(self):
+        self.service.order("2330.TW", "buy", 10, float(math.ceil(self.bar("2330.TW", "2026-12-23")[4] * 1.03)))
+        self.tick("2026-12-24T21:30")
+        self.service.save_plan(ANSWERS)
+        self.service.save_lesson("what-is-stock", 3)
+        self.service.save_setting("etf_reminder", "2026-12-01")
+        pos = self.service.practice_view()["positions"][0]
+        self.service.quotes["2330.TW"] = Quote("2330.TW", "台積電", "2026-12-24", "2026-12-24T13:30:00+08:00", round(pos["stop"] - 1, 1), pos["price"], pos["stop"], pos["price"], pos["stop"] - 1, 1000)
+        self.assertIn("練習帳戶", self.service.today(seen=False)["task"]["title"])
+        low = price_floor = self.service.quotes["2330.TW"].price
+        self.service.order("2330.TW", "sell", 10, float(math.ceil(price_floor)))
+        self.assertNotIn("練習帳戶", self.service.today(seen=False)["task"]["title"])  # 已掛賣單就不再重複催
+        self.service.quotes["2412.TW"] = Quote("2412.TW", "中華電", "2026-12-20", "2026-12-20T13:30:00+08:00", 50.0, 50.0, 50.0, 50.0, 50.0, 1000)
+        close = self.bar("2412.TW", "2026-12-24")[4]
+        self.assertTrue(self.service.order("2412.TW", "buy", 1, float(math.floor(close)))["id"])  # 舊報價不會蓋過較新的收盤價
+        with patch.object(self.service.practice, "bar", return_value=None), patch.object(sources, "fetch_quotes", return_value={}):
+            self.service.quotes.pop("2317.TW", None)
+            with self.assertRaisesRegex(ValueError, "查不到這檔的價錢"):
+                self.service.order("2317.TW", "buy", 1, 100.0)
+
     def test_automatic_order_filled_on_an_ex_day(self):
         with self.service.store.db() as c:
             c.execute("DELETE FROM orders")
@@ -854,20 +895,47 @@ class CoachTest(AppCase):
         self.assertTrue(any("處置股票，買賣受到限制到 12 月 29 日" in e for e in today["events"]))
         for event in today["events"]:
             self.assertIn(event, ask.call_args[0][0])
-        self.now = moment("2026-12-24T22:31")
+        self.market.night = False
+        self.tick("2026-12-28T15:00")
+        self.assertIsNone(self.service.today()["digest"])  # 新的一天收盤後，不能拿前一天的收盤重點充數
 
     def test_digest_and_demo_do_not_wait_forever(self):
         self.market.night = False
         self.tick("2026-12-24T22:00")
         self.assertFalse(self.service.done("decide", "2026-12-24"))
+        self.now = moment("2026-12-24T22:31")
+        self.service.errors["法人與融資"] = "失敗"  # 網路錯誤等重試時，不能直接跳過
+        self.assertFalse(self.service._evening("2026-12-24"))
+        self.service.errors.clear()
         self.tick("2026-12-24T22:31")  # 融資一直沒公布，就用現有的
         self.assertTrue(self.service.done("decide", "2026-12-24"))
         self.assertEqual(self.service.today()["digest_error"], "沒開")
+
+    def test_live_poll_does_not_consume_monthly_etf_reminder(self):
+        self.service.save_plan(ANSWERS)
+        self.service.save_lesson("what-is-stock", 3)
+        self.tick("2026-12-23T23:00", times=1)
+        self.service.order("0050.TW", "buy", 1, self.service.price_of("0050.TW") // 0.05 * 0.05)
+        self.service.live()  # 背景輪詢不算使用者已經看過今天頁
+        self.assertIsNone(self.service.setting("etf_reminder"))
+        self.assertEqual(self.service.today()["task"]["title"], "這個月的 ETF 買了嗎？")
+        self.assertEqual(self.service.setting("etf_reminder"), "2026-12-23")
+
+    def test_unknown_stock_does_not_leak_english_or_pollute_finmind(self):
+        with patch.object(sources, "fetch_finmind") as ask:
+            for action in (lambda: self.service.stock("9999.TW"), lambda: self.service.buy("009999.TW", 50)):
+                with self.assertRaises(ValueError) as e:
+                    action()
+                self.assertIn("找不到這檔股票", str(e.exception))
+                self.assertNotRegex(str(e.exception), "[A-Za-z]")
+            self.assertNotIn("9999.TW", self.service.viewed)
+            self.assertEqual(ask.call_count, 0)
 
 
 class LLMTest(AppCase):
     def test_unknown_numbers(self):
         self.assertEqual(llm.unknown_numbers("停損 92.5，上漲 58%，分 3 步，目標 1,250", "停損價 92.54，機會 58%"), ["1250"])
+        self.assertEqual(llm.unknown_numbers("拿 11 萬買 ETF，可能跌到 3,426 元，不是 15 萬", "存款 110,000 元，範圍 3,426.8 元"), ["15"])
 
     def test_facts_do_the_arithmetic_and_keep_the_conclusion(self):
         self.evening()
@@ -883,6 +951,11 @@ class LLMTest(AppCase):
         self.assertIn("沒有買這一檔", source)
         self.assertIn("回答 5 題", source)
         self.service.save_plan(ANSWERS)
+        self.assertIn("買多少：照你的計畫", self.service.ask_source("我有 20 萬，可以買多少？", "0050.TW"))
+        self.assertIn("110,000 元慢慢買進", self.service.ask_source("我有 20 萬，可以買多少？", "0050.TW"))
+        self.service.store.save_rows("companies", [("0056.TW", "元大高股息", "ETF", "TW")])
+        self.market.bars["0056.TW"] = self.market.bars["0050.TW"]
+        self.assertIn("買多少：先不要買這一檔", self.service.ask_source("我有 20 萬，可以買多少？", "0056.TW"))
         general = self.service.ask_source("我每個月該買多少？")
         self.assertIn(f"每個月用 {self.service.plan_result()['monthly_etf']:,} 元買 0050", general)
         self.assertNotIn("None", source + general)

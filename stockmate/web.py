@@ -127,10 +127,11 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                 body = None
             if not isinstance(body, dict):
                 return self._json(400, {"error": "送出的內容看不懂，請重新整理頁面再試一次。"})
-            if self.path == "/api/ask":
+            path = urlsplit(self.path).path
+            if path == "/api/ask":
                 return self._ask(body)
-            if self.path in posts:
-                return self._run(posts[self.path], body)
+            if path in posts:
+                return self._run(posts[path], body)
             self._json(404, {"error": "沒有這個功能。"})
 
         def _ask(self, body: dict[str, Any]) -> None:

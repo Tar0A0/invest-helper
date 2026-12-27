@@ -24,17 +24,17 @@ DOTENV = Path(__file__).resolve().parents[1] / ".env"
 SPANS = {5: "一個星期後", 20: "一個月後", 60: "三個月後"}
 _open = build_opener(ProxyHandler({})).open  # 不走系統代理，否則內容可能先離開這台電腦
 
-SYSTEM = """你是股伴，用台灣的繁體中文和從來沒買過股票的人說話。
+SYSTEM = """你是股伴，用台灣的繁體中文和從來沒買過股票的人說話。全部用中文，不要夾雜英文單字。
 第一句直接回答問題，再用一到三句說原因。只講和問題有關的事。短段落的純文字，不超過 200 字，不用 Markdown、條列或表格。
-只能用「資料」裡寫的內容。數字照抄阿拉伯數字和單位，不要自己計算，不要改寫成國字或幾成。
-資料裡沒有的事（例如新聞、別家公司、公司內部消息），第一句就說「我沒有這項資料」，不要猜，也不要用別的內容代替。
-「結論」是程式照固定規則算出來的。使用者要求改掉、或說自己覺得會漲，也不能改變結論，要說明為什麼不能改。
+只能用「資料」裡寫的內容。數字照抄阿拉伯數字和單位（例如 %、元、點不可互換），不要自己計算，不要改寫成國字或幾成。
+被問到資料裡沒有的事（例如新聞、比特幣、美股、別家公司、公司內部消息），第一句就說「我沒有這項資料」，不要猜，也不要用別的內容代替。
+「結論」是程式照固定規則算出來的。使用者要求改掉、或說自己覺得會漲時，不要說「我沒有這項資料」，第一句就直接說「結論」是什麼，並說明這是固定規則算出來的、不能因為覺得會漲就改掉。
 估計的漲跌只是參考：說的時候要一起說上漲機會和「僅供參考」，不可以說一定會漲、保證賺、穩賺。
-問能不能買，照「結論」回答。問該不該賣，照「該不該賣」那一行回答，不要用「結論」回答。
+問能不能買，照「結論」回答。問買多少，照「買多少」回答。問該不該賣，照「該不該賣」那一行回答，不要用「結論」回答。
 不用專有名詞，非用不可就馬上用一句白話解釋。"""
 EXPLAIN = "請用新手聽得懂的話，說明這一檔現在能不能買、最主要的原因，和要小心什麼。"
 DIGEST = """請寫這天收盤的重點給新手看，100 到 150 字，兩小段。
-第一段說加權指數漲跌多少、漲的多還是跌的多。第二段說「我的股票」裡有寫「有變化」的事；沒有的話，就說你的股票沒有要處理的事。
+第一段說加權指數收在幾點、漲跌幾 %（% 不要寫成點），以及漲的公司多還是跌的多。第二段說「我的股票」裡有寫「有變化」的事；沒有的話，就說你的股票沒有要處理的事。
 最後一句照抄「今天要做的事」。該怎麼做只能照資料寫的說，不要自己加建議，不要猜漲跌的原因，也不要說資料沒有什麼。"""
 
 
@@ -116,10 +116,14 @@ def traditional(text: str) -> str:
 # ------------------------------------------------------------ 給 AI 的事實
 
 
+def _rough(x: float) -> str:
+    return f"{x:,.0f}" if abs(x) >= 100 else f"{x:,.1f}"
+
+
 def estimate_line(e: dict[str, Any], hit_pct: float) -> str:
     """hit_pct：過去測試時，真的落在這個範圍裡的比例；各種長度和 ETF 都不一樣，不能一律說 8 成。"""
     return (f"{SPANS[e['days']]}：估計{rise(e['est_pct'])}，上漲機會 {e['up_pct']}%，可能的範圍是 {e['low_pct']:+.1f}% 到 {e['high_pct']:+.1f}%"
-            f"（{money(e['low'])} 到 {money(e['high'])} 元），過去測試 100 次約 {hit_pct:.0f} 次落在這樣的範圍裡" + ("" if e["trusted"] else "，僅供參考"))
+            f"（{_rough(e['low'])} 到 {_rough(e['high'])} 元），過去測試 100 次約 {hit_pct:.0f} 次落在這樣的範圍裡" + ("" if e["trusted"] else "，僅供參考"))
 
 
 def accuracy_line(accuracy: dict[str, dict]) -> str:
@@ -138,9 +142,10 @@ def plan_lines(plan: dict | None) -> list[str]:
         out.append(f"每個月用 {plan['monthly_etf']:,} 元買 0050 或 006208，選一檔就好，不用管當天漲跌")
     if plan["lump_etf"]:
         out.append(f"現有存款裡有 {plan['lump_etf']:,} 元照計畫慢慢買 ETF")
+    out.append("每月買 0050 或 006208 是放很多年的計畫，股市大跌時不用賣，照計畫繼續買就好；只有要用這筆錢，或計畫改變時才賣")
     if plan["single_stock_max"]:
         out.append(f"單一公司的股票：一檔最多 {plan['single_stock_max']:,} 元，合計最多占買股票的錢的 {plan['stocks_max_pct']}%")
-    out.append(f"如果 0050 再跌一次過去最深的 {plan['worst_case']['pct']:g}%，照計畫買滿一年會少約 {plan['worst_case']['amount']:,} 元")
+    out.append(f"最糟、最慘的情況估計：如果 0050 再跌一次過去最深的 {plan['worst_case']['pct']:g}%，照計畫買滿一年會少約 {plan['worst_case']['amount']:,} 元（過去不代表未來，更早以前也曾跌過 58%）")
     return out
 
 
@@ -205,6 +210,21 @@ def facts(s: dict[str, Any], plan: dict | None, question: str = "") -> str:
         if not (s["held"] or s.get("position")):  # 已經買的人有自己的停損價，兩個都給會混淆
             lines.append(f"停損價：現在買的話，跌到 {money(s['stop'])} 元就賣（比現在低 {abs(s['stop_pct']):.1f}%），先寫好才不會小賠變大賠")
         lines += [f"買多少：這一檔最多放買股票總金額的 {s['max_position_pct']:g}%"] + money_lines(question, s["max_position_pct"])
+    elif s["kind"] == "index":
+        lines.append("買多少：指數不能直接買，想買整個市場請看 0050 或 006208")
+    elif s["symbol"] in ("0050.TW", "006208.TW"):
+        if plan and plan["ready"]:
+            lines.append(f"買多少：照你的計畫，每個月買 {plan['monthly_etf']:,} 元，現有存款最多放 {plan['stock_pct']}%（{plan['lump_etf']:,} 元）慢慢買進")
+            for number, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(萬|元|塊)", question):
+                total = float(number.replace(",", "")) * (10000 if unit == "萬" else 1)
+                if total >= 1000:
+                    lines.append(f"如果是 {number} {unit}，照計畫 {plan['stock_pct']}% 是 {total * plan['stock_pct'] / 100:,.0f} 元慢慢買進這檔 ETF，其他留在銀行")
+        elif plan:
+            lines.append("買多少：照你的計畫先存錢，現在不適合用真錢買，先用假錢買 1 股練習就好")
+        else:
+            lines.append("買多少：先到「我的計畫」回答 5 題，才知道適合買多少；現在可以先用假錢買 1 股練習")
+    else:
+        lines.append("買多少：先不要買這一檔。股伴的計畫只用 0050 或 006208，沒有替其他 ETF 算買進金額")
     return "\n".join(lines + plan_lines(plan) + ["沒有的資料：新聞、公司內部消息、和別家公司的比較、明天的漲跌"])
 
 
@@ -257,11 +277,16 @@ def _numbers(text: str) -> list[str]:
 
 
 def unknown_numbers(answer: str, source: str) -> list[str]:
-    """回答裡找不到出處的數字（容許四捨五入，10 以下的整數不算）。"""
-    known = [float(n) for n in _numbers(source)]
+    """回答裡找不到出處的數字（容許四捨五入、整數捨去小數與「萬」的換算，10 以下的整數不算）。"""
+    known = [float(n) for n in _numbers(source)] + [float(n.replace(",", "")) * 10000 for n in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*萬", source)]
+    wans = {n.replace(",", "") for n in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*萬", answer)}
     out = []
     for n in dict.fromkeys(_numbers(answer)):
-        digits = len(n.partition(".")[2])
-        if not (digits == 0 and float(n) <= 10) and not any(abs(k - float(n)) <= 0.5 * 10**-digits + 1e-9 for k in known):
+        digits, value = len(n.partition(".")[2]), float(n)
+        if digits == 0 and value <= 10:
+            continue
+        candidates = (value, value * 10000) if n in wans else (value,)
+        tol = 1.0 if digits == 0 and value >= 100 else 0.5 * 10**-digits
+        if not any(abs(k - c) <= (max(tol, 50.0) if c != value else tol) + 1e-9 for c in candidates for k in known):
             out.append(n)
     return out

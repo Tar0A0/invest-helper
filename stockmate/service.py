@@ -14,7 +14,6 @@ import os
 import re
 import sqlite3
 import subprocess
-import sqlite3
 import sys
 import threading
 import time
@@ -112,7 +111,7 @@ class Service:
         self.code = code_files()
         self.data = store.path.parent
         self.study = load_study(self.data / "study.json")
-        self.practice = Practice(store, self._stop_for, self._review)
+        self.practice = Practice(store, self._stop_for, self._review, self._active_day, self._effective)
         self.quotes: dict[str, sources.Quote] = {}
         self.live_breadth: dict[str, Any] | None = None
         self.errors: dict[str, str] = {}
@@ -198,6 +197,15 @@ class Service:
 
     def _next_day(self, day: str) -> str:
         return next_trading_day(date.fromisoformat(day), self.holidays).isoformat()
+
+    def _effective(self, day: str) -> str:
+        """除權息日遇到颱風或休市時，順延到下一個交易日才生效。"""
+        return day if is_trading_day(date.fromisoformat(day), self.holidays) else self._next_day(day)
+
+    def _active_day(self) -> str:
+        """除權息與帳本已生效的交易日：今天已開盤就用今天，開盤前或休市用上一個收盤日。"""
+        moment = now()
+        return moment.date().isoformat() if is_trading_day(moment.date(), self.holidays) and moment.time() >= clock(9) else self.settled()
 
     def _days(self, until: str, n: int) -> list[str]:
         """最近 n 個真的有開盤的日子（以大盤日線為準，颱風假不會混進來），舊到新。"""
@@ -336,6 +344,8 @@ class Service:
                 if last:
                     log.warning("%s 的股價沒有更新，先用到 %s：%s", symbol, last, e)
                     return
+                if isinstance(e, ValueError):
+                    raise ValueError("找不到這檔股票。請用「看股票」頁的搜尋再找一次。") from e
                 raise
             dividends = self._exdate_cash(symbol, bars, history)
             self.store.save_history(symbol, sources.History(self._fill_gaps(symbol, bars, history.splits, day), dividends, history.splits), now().isoformat(timespec="seconds"))
@@ -579,8 +589,8 @@ class Service:
         return None
 
     def _evening(self, day: str) -> bool:
-        """當天的分析已經定案：晚上那次算完了，或等到 22:30 就用現有的。"""
-        return self.done("night", day) or now() >= at(day, 22, 30) and not self._behind(engine.ETF, day)
+        """當天的分析已經定案：晚上那次算完了，或收盤分析完成後等到 22:30 仍未公布就用現有的。"""
+        return self.done("night", day) or (self.done("close", day) and "法人與融資" not in self.errors and now() >= at(day, 22, 30) and not self._behind(engine.ETF, day))
 
     def _decide(self) -> bool | None:
         day = self.settled()
@@ -657,11 +667,13 @@ class Service:
                 c.execute("DELETE FROM exdates WHERE day > ?", (today,))  # 日期可能更改，未來的整批換掉
                 c.executemany("INSERT OR REPLACE INTO exdates VALUES (?, ?, ?, ?, ?)", rows)
             self._mark("exdates")
-        following, mine = self._next_day(today), set(self.mine())
-        for r in self.store.rows("SELECT * FROM exdates WHERE day > ? AND day <= ?", (today, following)):  # 除權息日剛好休市時，下一個交易日才反映
-            if r["symbol"] in mine:
+        active = self._active_day()
+        following, mine = self._next_day(active), set(self.mine())
+        for r in self.store.rows("SELECT * FROM exdates WHERE day > ? AND day <= ?", (active, following)):  # 除權息日剛好休市時，下一個交易日才反映
+            eff = self._effective(r["day"])
+            if r["symbol"] in mine and active < eff <= following:
                 gives = f"每股 {money(r['cash'])} 元股利" if r["cash"] else "要發的股利或股票"
-                self._alert_once(f"ex {r['symbol']} {r['day']}", f"{self.name_of(r['symbol'])} {when(r['day'])}除{r['kind']}", f"那天股價會先扣掉{gives}，看起來下跌是正常的，不是大跌。")
+                self._alert_once(f"ex {r['symbol']} {r['day']}", f"{self.name_of(r['symbol'])} {when(eff)}除{r['kind']}", f"那天股價會先扣掉{gives}，看起來下跌是正常的，不是大跌。")
         return None
 
     def _update_revenue(self) -> bool | None:
@@ -820,13 +832,14 @@ class Service:
 
     def holdings(self) -> dict[str, dict[str, Any]]:
         """用真錢買的紀錄。停損價會扣掉買進後已除息的現金，否則除息那天會誤報。"""
-        today, out = now().date().isoformat(), {}
+        active, out = self._active_day(), {}
         for h in self.store.rows("SELECT * FROM holdings"):
-            events = [e for e in self.practice.events(h["symbol"], today) if e[0] > h["day"]]
-            unknown = self.store.rows("SELECT day FROM exdates WHERE symbol = ? AND day > ? AND day <= ? AND kind LIKE '%權%' AND stock_rate IS NULL", (h["symbol"], h["day"], today))
-            changed = max([e[0] for e in events if e[2] == "split"] + [r["day"] for r in unknown], default=None)  # 現金增資的配股率是 0，持股不變
+            events = [e for e in self.practice.events(h["symbol"], active) if e[0] > h["day"]]
+            unknown = [eff for r in self.store.rows("SELECT day FROM exdates WHERE symbol = ? AND day <= ? AND kind LIKE '%權%' AND stock_rate IS NULL", (h["symbol"], active))
+                       if h["day"] < (eff := self._effective(r["day"])) <= active]
+            changed = max([e[0] for e in events if e[2] == "split"] + unknown, default=None)  # 現金增資的配股率是 0，持股不變
             # 股數變多後股價按比例下降，舊的停損價不能用；ETF 是長期計畫，本來就不設停損
-            stop = None if changed or is_etf(h["symbol"]) else round(h["stop"] - sum(e[3] for e in events), 2)
+            stop = None if changed or is_etf(h["symbol"]) or not h["stop"] else round(max(0.01, h["stop"] - sum(e[3] for e in events)), 2)
             rights = changed and f"{when(changed)}公司多發股票或分割，股價按比例下降是正常的，不是大跌。原本記的買進價和停損價已經不準，停損提醒先暫停。請按「我已經賣掉了」清掉紀錄，再用券商 App 上調整後的成本價重新記一次。"
             out[h["symbol"]] = {"day": h["day"], "price": h["price"], "stop": stop, "rights": rights, "rights_day": changed}
         return out
@@ -842,7 +855,10 @@ class Service:
         if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or not 0 < price < 1_000_000:
             raise ValueError("請填你買進的價錢，例如 52.5。")
         stop = 0.0
-        if not is_etf(symbol):
+        if is_etf(symbol):
+            if symbol not in self.names and not self._last_bar(symbol):
+                self._sync(symbol, self.settled(), 2)
+        else:
             self._sync(symbol, self.settled(), 10)
             s = self.series(symbol)
             if len(s.days) < 20:
@@ -885,8 +901,10 @@ class Service:
         is_open = is_trading_day(moment.date(), self.holidays) and moment.time() < clock(13, 30)  # 遇到臨時休市，單會自己留到下一個交易日
         day = moment.date().isoformat() if is_open else self._next_day(moment.date().isoformat())
         bar, quote = self.practice.bar(symbol, self.settled()), self.quotes.get(symbol)
-        last = quote.day if quote else bar[0]
-        exdates = self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day > ? AND day <= ? ORDER BY day", (symbol, last, day))
+        if quote and bar and quote.day < bar[0]:
+            quote = None
+        last = quote.day if quote else (bar[0] if bar else "")
+        exdates = [r for r in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day <= ? ORDER BY day", (symbol, day)) if last < self._effective(r["day"]) <= day]
         reference = reference_price(quote, bar and bar[4], exdates, day)
         if not reference:
             raise ValueError("現在查不到這檔的價錢，請晚一點再下單。")
@@ -903,12 +921,13 @@ class Service:
     def practice_view(self) -> dict[str, Any]:
         return self.practice.view(self.price_of, self.name_of)
 
-    def _stop_for(self, symbol: str, price: float) -> float | None:
+    def _stop_for(self, symbol: str, price: float, day: str = "9999-12-31") -> float | None:
         """練習帳戶買進單一公司的股票時，順便記好停損價。"""
         if kind_of(symbol) != "stock":
             return None
         s = self.series(symbol)
-        return round_down_to_tick(symbol, price * s.stop_price(len(s.days) - 1) / s.close[-1]) if len(s.days) > 1 else None
+        i = max((k for k, d in enumerate(s.days) if d <= day), default=len(s.days) - 1)
+        return round_down_to_tick(symbol, price * s.stop_price(i) / s.close[i]) if len(s.days) > 1 else None
 
     def _review(self, trade: dict[str, Any], before: dict[str, Any]) -> dict[str, list[str]]:
         s = self.series(trade["symbol"])
@@ -937,7 +956,7 @@ class Service:
         return bar and bar[4]
 
     def version(self) -> str:
-        return f"{max(self.code.values()):.0f}-{max(p.stat().st_mtime for p in (PACKAGE / 'static').iterdir()):.0f}"
+        return f"{max(self.code.values()):.0f}-{max(p.stat().st_mtime for p in (PACKAGE / 'static').iterdir() if p.is_file()):.0f}"
 
     def live(self) -> dict[str, Any]:
         warned = self.warnings()
@@ -945,7 +964,7 @@ class Service:
                  "warning": warned.get(w["symbol"], {}).get("kind"), "spark": self._spark(w["symbol"])} for w in self.watchlist()]
         quotes = {s: {"price": q.price, "prev_close": q.prev_close, "pct": round((q.price / q.prev_close - 1) * 100, 2) if q.price and q.prev_close else None,
                       "day": q.day, "time": q.time[11:19], "name": self.name_of(s)} for s, q in self.quotes.items()}
-        today = self.today()
+        today = self.today(seen=False)
         fixed = today | {"index": None, "mine": [r | {"price": None, "pct": None} for r in today["mine"]]}  # 報價一直在變，不算「今天頁有變」
         orders = self.store.rows("SELECT id, status FROM orders ORDER BY id DESC LIMIT 50")
         stamp = hashlib.md5(json.dumps([fixed, orders], ensure_ascii=False).encode()).hexdigest()
@@ -982,7 +1001,7 @@ class Service:
         day = max((r["day"] for r in rows.values()), default=None)
         stocks = [s for s, r in rows.items() if r["day"] == day and kind_of(s) == "stock"]
         ranked = sorted(((next(e["est_pct"] for e in rows[s]["forecast"] if e["days"] == 20), s) for s in stocks if rows[s]["forecast"]), reverse=True) if len(stocks) >= 50 else []
-        digest = self.store.rows("SELECT * FROM digests ORDER BY day DESC LIMIT 1")
+        digest = self.store.rows("SELECT * FROM digests WHERE day = ?", (day,)) if day else []
         index, breadth = rows.get(INDEX), self._breadth()
         events, notes = self._events(warned)
         return {"day": day, "stage": day and ("night" if self.done("night", day) else "close"), "task": self._task(notes, breadth, seen), "breadth": breadth,
@@ -994,8 +1013,8 @@ class Service:
     def _events(self, warned: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
         """（我的股票有哪些事, 其中今天值得看一眼的）。都由程式算出，AI 只負責寫成文字。"""
         events, notes = [], []
-        today, holdings = now().date().isoformat(), self.holdings()
-        tomorrow, week = self._next_day(today), (now().date() + timedelta(days=7)).isoformat()
+        active, holdings = self._active_day(), self.holdings()
+        tomorrow, week = self._next_day(active), (now().date() + timedelta(days=7)).isoformat()
         newest = max((r["day"] for r in self.rows.values()), default="")
         for symbol in self.mine():
             name, r, held, look = self.name_of(symbol), self.rows.get(symbol), holdings.get(symbol), None
@@ -1012,16 +1031,20 @@ class Service:
                 texts.append("被列為注意股票，最近的買賣不太正常，還沒買的先不要買" if w["kind"] == "notice" else f"是處置股票，買賣受到限制到 {when(w['end'])}，想賣時不一定能馬上賣掉")
                 if w["start"] >= newest:
                     look = f"交易所把它列為{'注意' if w['kind'] == 'notice' else '處置'}股票，表示最近的買賣不太正常。還沒買的先不要買。"
-            for e in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day > ? AND day <= ? ORDER BY day", (symbol, today, week)):
+            for e in self.store.rows("SELECT * FROM exdates WHERE symbol = ? AND day > ? AND day <= ? ORDER BY day", (symbol, active, week)):
+                eff = self._effective(e["day"])
+                if not active < eff <= week:
+                    continue
                 gives = f"每股 {money(e['cash'])} 元的股利" if e["cash"] else "要發的股利或股票"
-                texts.append(f"{when(e['day'])}除{e['kind']}，那天股價會先扣掉{gives}，看起來下跌是正常的")
-                if e["day"] == tomorrow:
-                    look = f"{when(e['day'])}股價會先扣掉{gives}，看起來像下跌，不是賠錢，不用急著賣。"
+                texts.append(f"{when(eff)}除{e['kind']}，那天股價會先扣掉{gives}，看起來下跌是正常的")
+                if eff == tomorrow:
+                    look = f"{when(eff)}股價會先扣掉{gives}，看起來像下跌，不是賠錢，不用急著賣。"
             events += [f"{name}：{t}" for t in texts]
             if look:
                 notes.append({"title": f"看一眼{name}的變化", "why": look, "label": f"看{name}", "href": f"#look/{symbol}"})
+        selling = {r["symbol"]: r["n"] for r in self.store.rows("SELECT symbol, SUM(shares) AS n FROM orders WHERE account = 'me' AND side = 'sell' AND status = 'waiting' GROUP BY symbol")}
         for symbol, p in self.practice.state("me")["positions"].items():
-            if p["stop"] and (price := self.price_of(symbol)) and price <= p["stop"]:
+            if p["stop"] and selling.get(symbol, 0) < p["shares"] and (price := self.price_of(symbol)) and price <= p["stop"]:
                 name = self.name_of(symbol)
                 notes.insert(0, {"title": f"練習帳戶的{name}跌到停損價了", "why": f"你買的時候定好跌到 {money(p['stop'])} 元就賣，現在是 {money(price)} 元。用假錢練習照計畫賣一次，以後用真錢才做得到。",
                                  "label": "去練習賣出", "href": f"#practice/{symbol}/sell"})
@@ -1081,6 +1104,13 @@ class Service:
 
     def stock(self, symbol: Any) -> dict[str, Any]:
         day, kind = self.settled(), kind_of(check_symbol(symbol))
+        known = symbol in self.names or bool(self._last_bar(symbol))
+        loading = self._loader.submit(self._load_fundamentals, symbol) if kind == "stock" and known else None
+        try:
+            self._sync(INDEX, day, 10)
+        except (OSError, ValueError, RuntimeError) as e:
+            log.warning("大盤的股價抓不到：%s", e)
+        self._sync(symbol, day, 10)
         if symbol not in self.viewed:
             self.viewed.append(symbol)
         if symbol not in self.quotes:
@@ -1088,12 +1118,8 @@ class Service:
                 self.quotes = self.quotes | sources.fetch_quotes([symbol])
             except (OSError, ValueError, RuntimeError) as e:
                 log.warning("%s 的報價抓不到：%s", symbol, e)  # 沒有即時價仍可分析
-        loading = self._loader.submit(self._load_fundamentals, symbol) if kind == "stock" else None
-        try:
-            self._sync(INDEX, day, 10)
-        except (OSError, ValueError, RuntimeError) as e:
-            log.warning("大盤的股價抓不到：%s", e)
-        self._sync(symbol, day, 10)
+        if kind == "stock" and loading is None:
+            loading = self._loader.submit(self._load_fundamentals, symbol)
         if loading:
             try:
                 loading.result(timeout=12)
@@ -1102,12 +1128,13 @@ class Service:
         inputs = self.store.inputs(symbol)
         s, plan, warned = Series(inputs), self.plan_result(), self.warnings()
         r, i = self.analyse(s), len(s.days) - 1
-        today = now().date().isoformat()
-        exdate = self.store.rows("SELECT day, kind, cash, stock_rate FROM exdates WHERE symbol = ? AND day >= ? ORDER BY day LIMIT 1", (symbol, today))
+        today, prev = now().date().isoformat(), self.settled() if not is_trading_day(now().date(), self.holidays) else last_settled_day(now().replace(hour=0, minute=0), self.holidays).isoformat()
+        exdates = [x | {"day": eff} for x in self.store.rows("SELECT day, kind, cash, stock_rate FROM exdates WHERE symbol = ? AND day > ? ORDER BY day", (symbol, prev))
+                   if (eff := self._effective(x["day"])) >= today]
         company, learning = self.names.get(symbol, {}), kind == "stock" and not self.study["rules"]["passed"]
         held, warning = self._held_view(symbol), warned.get(symbol)
         facts = {"symbol": symbol, "name": self.name_of(symbol), "kind": kind, "industry": company.get("industry"), "close": s.close[i], "turnover": r["turnover"], "past": r["past"], "forecast": r["forecast"],
-                 "verdict": r["verdict"], "checks": r["checks"], "plan": plan, "warning": warning, "exdate": exdate[0] if exdate else None, "held": held, "learning_only": learning,
+                 "verdict": r["verdict"], "checks": r["checks"], "plan": plan, "warning": warning, "exdate": exdates[0] if exdates else None, "held": held, "learning_only": learning,
                  "first": s.days[0], **self._company_numbers(symbol, inputs, s)}
         out = {"symbol": symbol, "name": facts["name"], "as_of": s.days[i], "market": company.get("market") or ("TWO" if symbol.endswith("TWO") else "TW"), "industry": facts["industry"], "kind": kind,
                "warning": warning and {k: warning[k] for k in ("kind", "start", "end", "text")}, "exdate": facts["exdate"], "held": held, "watched": any(w["symbol"] == symbol for w in self.watchlist()),
@@ -1131,7 +1158,7 @@ class Service:
                 "avg_year": ((s.total[i] / s.total[0]) ** (1 / span) - 1) * 100 if span >= 5 else None, "years": span}
 
     def _suggest(self, symbol: str, r: dict[str, Any], plan: dict[str, Any] | None, learning: bool) -> dict[str, Any] | None:
-        real = not learning and plan and plan["ready"]
+        real = bool(not learning and plan and plan["ready"] and plan["single_stock_max"])
         base = plan["lump_etf"] if real else self.practice_view()["accounts"]["me"]["total"]
         shares = int(base * r["max_position_pct"] / 100 / r["close"])
         if not shares:
@@ -1146,7 +1173,7 @@ class Service:
         if not text:
             return []
         found = [c for s, c in self.names.items() if s.startswith(text) or text in c["name"].upper().replace("臺", "台")]
-        found.sort(key=lambda c: (not c["symbol"].startswith(text), not c["name"].startswith(text), len(c["symbol"]), c["symbol"]))
+        found.sort(key=lambda c: (not c["symbol"].startswith(text), not c["name"].upper().replace("臺", "台").startswith(text), len(c["symbol"]), c["symbol"]))
         code = text.partition(".")[0]
         if not found and re.fullmatch(r"\d{4,6}[A-Z]?", code):  # 公司名單還沒下載好時，直接問交易所
             quotes = sources.fetch_quotes([f"{code}.TW", f"{code}.TWO"])
