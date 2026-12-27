@@ -536,6 +536,39 @@ class StudyTest(unittest.TestCase):
             self.assertEqual((got["rules"]["passed"], got["rules"]["decided"], got["replay"]["stocks_used"]), (rules.PASSED, rules.DECIDED, rules.PASSED))
             self.assertEqual(tuple(c["key"] for c in got["rules"]["conditions"] if c["used"]), rules.USED)
 
+    def test_what_happens_after_a_find_is_measured_without_the_future(self):
+        s = self.series["2305.TW"]
+        i, universe = 400, {int(s.days[400][:4]): {"2305.TW"}}
+        with patch.object(Series, "finds", lambda self, k: {"volume": 3.0} if k == i else {}):
+            rows = study.find_rows(s, universe, s.days[-1])
+        event = next(r for r in rows[20] if r["finds"])
+        self.assertEqual((event["day"], event["known"]), (s.days[i], s.days[i + 20]))
+        paid = s.bars[i + 1][1]  # 隔天開盤才買得到，發生當天和隔天開盤前的漲跌不算
+        self.assertAlmostEqual(event["ret"], (s.close[i + 20] / paid - 1) * 100)
+        self.assertEqual({r["day"][:4] for r in rows[5]}, {s.days[i][:4]})
+        self.assertLessEqual(max(r["known"] for r in rows[60]), s.days[-1])
+
+    def test_find_verdict_finds_a_real_effect_and_ignores_luck(self):
+        days, rng = [d for d in weekdays(2400) if d >= "2018"], random.Random(4)
+
+        def rows(effect):
+            out = []
+            for k, d in enumerate(days[:-20]):
+                market = rng.gauss(0, 3)
+                for n in range(12):
+                    hit = n == k % 12
+                    out.append({"day": d, "known": days[k + 20], "finds": {"volume"} if hit else {"low"} if d < study.VERIFY and n == 0 else set(), "ret": market + rng.gauss(effect if hit else 0, 4)})
+            return out
+        for effect, real in ((2, True), (-2, True), (0, False)):
+            sample = rows(effect)
+            got = study.find_study({20: sample})
+            self.assertEqual(got["volume"]["real"], real, effect)
+            self.assertAlmostEqual(got["volume"]["20"]["all"]["excess_pct"], effect * 11 / 12, delta=0.4)  # 比的是包含自己在內的平均
+            self.assertFalse(got["low"]["real"])  # 只在前一段發生過，不算數
+            self.assertEqual((got["high"]["20"]["all"]["times"], got["high"]["real"]), (0, False))
+        self.assertFalse(study.really({"t": 3.0}, {"t": -3.0}))
+        self.assertTrue(study.really({"t": -2.0}, {"t": -2.1}))
+
     def test_weekly_run_continues_with_old_data_when_the_download_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -559,7 +592,8 @@ class StudyTest(unittest.TestCase):
         with patch.multiple(study, TEST_YEAR=2026, VERIFY="2026-01-01"), patch("sys.stderr"):
             got = study.study(self.series, self.universe)
         json.dumps(got, allow_nan=False)
-        self.assertEqual(set(got), {"to", "from", "stocks", "delisted", "model", "forecast_test", "rules", "replay", "etf"})
+        self.assertEqual(set(got), {"to", "from", "stocks", "delisted", "model", "forecast_test", "finds", "rules", "replay", "etf"})
+        self.assertEqual(set(got["finds"]), {"volume", "high", "low", "buying", "selling"})
         self.assertEqual((got["stocks"], got["delisted"], got["to"]), (12, 1, MARKET[-1][0]))
         self.assertLessEqual(len(got["replay"]["curve"]), 200)
         self.assertEqual(got["replay"]["curve"][-1][0], MARKET[-1][0])

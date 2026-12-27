@@ -20,6 +20,11 @@
 - 例外：漲跌模型在第一次試算後改過結構（誤差分布改用當時的全部訓練資料、平常的漲跌不隨波動放大、0050 的誤差
   分開算），原因是 2019 年只靠 2018 一年的誤差會整批偏低。之後 0050 的「8 成範圍」實際只中 7 成，又加上一條先寫定的
   作法：範圍照以前的命中率放寬或收窄（目標落空 20%、每次修正 0.05，都沿用舊版），個股和 0050 都更接近 8 成才採用。
+- 自動找到的事（rules.Series.finds，2026-12-28 看結果以前寫定）：成交量變大、一年新高、一年新低、大機構連續買、連續賣，共 5 種。
+  門檻就是畫面上用的，不為了成績調整。每年的 60 檔、每個交易日都看；當天收盤後（法人是晚上）知道，隔天開盤買，5、20、60 個
+  交易日後收盤賣，和同一天買 60 檔全部的平均比。兩邊都不扣費用，因為要看的是差別。
+  真的有差別 = 20 個交易日後，2017 到 2021 年和 2022 年以後兩段都同方向，而且兩段都 |t| ≥ 2。5 和 60 天只列出來，不拿來下結論。
+  注意與處置股票沒有 10 年的名單，不檢驗。不論結果好壞都照樣顯示，也不會因此改變示範帳戶的買賣。
 - t 值以日期為單位（同一天的股票一起漲跌，只算一筆），重疊的期間用 Newey-West 修正，範圍取天數的兩倍。
 """
 
@@ -51,12 +56,12 @@ LEARNING_RATE = 0.05
 # ------------------------------------------------------------ 統計
 
 
-def clustered(by_day: dict[str, list[float]], h: int) -> tuple[float, float]:
-    """（每天平均值的平均, t 值）"""
+def clustered(by_day: dict[str, list[float]], h: int, step: int = STEP) -> tuple[float, float]:
+    """（每天平均值的平均, t 值）。step 是每隔幾個交易日取樣一次。"""
     x = [statistics.fmean(v) for _, v in sorted(by_day.items())]
     if len(x) < 10:
         return (statistics.fmean(x) if x else 0.0), 0.0
-    mean, n, lags = statistics.fmean(x), len(x), 2 * h // STEP
+    mean, n, lags = statistics.fmean(x), len(x), 2 * h // step
     d = [v - mean for v in x]
     var = math.sumprod(d, d) + 2 * sum((1 - k / (lags + 1)) * math.sumprod(d[k:], d[:-k]) for k in range(1, min(lags, n - 1) + 1))
     return mean, mean / math.sqrt(var) * n if var > 1e-12 else 0.0
@@ -242,6 +247,54 @@ def rule_period(rows: list[dict]) -> dict:
     return out
 
 
+# ------------------------------------------------------------ 自動找到的事，之後怎麼了
+
+
+def find_rows(s: Series, universe: dict[int, set[str]], end: str) -> dict[int, list[dict]]:
+    """每個交易日發生了哪些事，和隔天開盤買進、h 天後收盤賣出的漲跌 %。"""
+    out: dict[int, list[dict]] = {h: [] for h in HORIZONS}
+    for i, day in enumerate(s.days[:-1]):
+        if s.symbol not in universe.get(int(day[:4]), ()):
+            continue
+        found, first = set(s.finds(i)), s.total[i + 1] * s.bars[i + 1][1] / s.close[i + 1]
+        for h in HORIZONS:
+            j = outcome(s, i, h, end)
+            if j is not None and j > i + 1:
+                out[h].append({"day": day, "known": s.days[j], "finds": found, "ret": (s.total[j] / first - 1) * 100})
+    return out
+
+
+def aftermath(rows: list[dict], key: str, h: int) -> dict:
+    """發生這件事的股票，和同一天全部股票的平均比。一天算一筆，不讓很多檔同時發生的日子占太多。"""
+    days = defaultdict(list)
+    for r in rows:
+        days[r["day"]].append(r)
+    pairs, times = {}, 0
+    for day, every in days.items():
+        if some := [r["ret"] for r in every if key in r["finds"]]:
+            times += len(some)
+            whole = [r["ret"] for r in every]
+            pairs[day] = [f(v) for v in (some, whole) for f in (statistics.fmean, lambda v: sum(x > 0 for x in v) / len(v) * 100)]
+    if not pairs:
+        return {"times": 0, "days": 0, "mean_pct": None, "up_pct": None, "all_pct": None, "all_up_pct": None, "excess_pct": None, "t": 0.0}
+    mean, up, all_mean, all_up = (statistics.fmean(c) for c in zip(*pairs.values()))
+    gap, t = clustered({d: [p[0] - p[2]] for d, p in pairs.items()}, h, 1)
+    return {"times": times, "days": len(pairs), "mean_pct": round(mean, 2), "up_pct": round(up), "all_pct": round(all_mean, 2), "all_up_pct": round(all_up), "excess_pct": round(gap, 2), "t": round(t, 1)}
+
+
+def really(design: dict, verify: dict) -> bool:
+    return min(abs(design["t"]), abs(verify["t"])) >= 2 and (design["t"] > 0) == (verify["t"] > 0)
+
+
+def find_study(rows: dict[int, list[dict]]) -> dict[str, dict]:
+    out = {}
+    for key in ("volume", "high", "low", "buying", "selling"):
+        spans = {str(h): {"all": aftermath(r, key, h), "design": aftermath([x for x in r if x["known"] < VERIFY], key, h), "verify": aftermath([x for x in r if x["day"] >= VERIFY], key, h)}
+                 for h, r in rows.items()}
+        out[key] = spans | {"real": really(spans["20"]["design"], spans["20"]["verify"])}
+    return out
+
+
 # ------------------------------------------------------------ 回推帳戶
 
 
@@ -340,12 +393,13 @@ def study(series: dict[str, Series], universe: dict[int, set[str]]) -> dict:
     gain = lambda v: round((v / engine.START_CASH - 1) * 100, 1)
     curve = [[a[0], gain(a[1]), gain(b[1]), gain(c[1])] for a, b, c in zip(demo["curve"], only["curve"], rules["curve"])]
     brief = lambda r: {"return_pct": r["return_pct"], "drawdown_pct": r["drawdown_pct"], "trades": len(r["trades"])}
+    found = [find_rows(s, universe, end) for s in picked]
     first = bisect_left(etf.days, start)
     drop = worst_drop(etf.total[first:], etf.days[first:])
     span = (date.fromisoformat(etf.days[-1]) - date.fromisoformat(etf.days[first])).days / 365.25
     return {
         "to": end, "from": curve[0][0], "stocks": len(picked), "delisted": sum(delisted(s, end) for s in picked),
-        "model": model, "forecast_test": tests,
+        "model": model, "forecast_test": tests, "finds": find_study({h: [r for one in found for r in one[h]] for h in HORIZONS}),
         "rules": {"conditions": conditions, "design": before, "verify": after | {"rules": brief(rules_new), "etf": brief(etf_new)}, "passed": PASSED, "decided": DECIDED},
         "replay": {"from": curve[0][0], "to": end, "stocks_used": PASSED, "demo": brief(demo), "etf": brief(only), "rules": brief(rules),
                    "curve": curve[:: math.ceil(len(curve) / 199)] + ([curve[-1]] if (len(curve) - 1) % math.ceil(len(curve) / 199) else [])},
