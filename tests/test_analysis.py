@@ -561,13 +561,24 @@ class StudyTest(unittest.TestCase):
             return out
         for effect, real in ((2, True), (-2, True), (0, False)):
             sample = rows(effect)
-            got = study.find_study({20: sample})
+            got = study.find_study({20: sample}, days)
             self.assertEqual(got["volume"]["real"], real, effect)
-            self.assertAlmostEqual(got["volume"]["20"]["all"]["excess_pct"], effect * 11 / 12, delta=0.4)  # 比的是包含自己在內的平均
+            self.assertAlmostEqual(got["volume"]["20"]["all"]["excess_pct"], effect, delta=0.4)
             self.assertFalse(got["low"]["real"])  # 只在前一段發生過，不算數
             self.assertEqual((got["high"]["20"]["all"]["times"], got["high"]["real"]), (0, False))
-        self.assertFalse(study.really({"t": 3.0}, {"t": -3.0}))
-        self.assertTrue(study.really({"t": -2.0}, {"t": -2.1}))
+        self.assertFalse(study.really({"t": 3.0, "days": 99}, {"t": -3.0, "days": 99}))
+        self.assertTrue(study.really({"t": -2.0, "days": 30}, {"t": -2.1, "days": 30}))
+        self.assertFalse(study.really({"t": -2.0, "days": 29}, {"t": -2.1, "days": 30}))
+
+    def test_t_value_knows_the_real_distance_between_days(self):
+        days, rng = weekdays(1000), random.Random(6)
+        values = {d: [rng.gauss(0.1, 1)] for d in days[::50]}  # 隔 50 天，20 天的報酬不會重疊：就是一般的 t 值
+        x = [v[0] for v in values.values()]
+        mean = sum(x) / len(x)
+        self.assertAlmostEqual(study.clustered(values, 20, days)[1], mean / math.sqrt(sum((v - mean) ** 2 for v in x)) * len(x))
+        every = {d: [rng.gauss(0.1, 1)] for d in days}
+        with patch.object(study, "STEP", 1):  # 天天都有時，和固定間隔的算法一樣
+            self.assertAlmostEqual(study.clustered(every, 20, days)[1], study.clustered(every, 20)[1])
 
     def test_weekly_run_continues_with_old_data_when_the_download_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
