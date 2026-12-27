@@ -1048,13 +1048,21 @@ class Service:
     def _found(self, stocks: list[str], warned: dict[str, Any], day: str) -> list[dict[str, Any]]:
         """每一種特別的事有哪幾檔，最明顯的排前面。法人資料晚上才公布，還沒算進去時 count 是 None。"""
         size = {"volume": lambda s, v: v, "buying": lambda s, v: v[1], "selling": lambda s, v: v[1], "warned": lambda s, v: (v == "punish", self.rows[s]["turnover"] or 0)}
-        out, night = [], self.done("night", day)
+        out, night, tested = [], self.done("night", day), self.study.get("finds") or {}
         for key, (title, meaning, care) in coach.FOUND.items():
             hits = [(s, warned[s]["kind"]) for s in stocks if s in warned] if key == "warned" else [(s, f[key]) for s in stocks if key in (f := self.rows[s].get("finds") or {})]
             hits.sort(key=lambda x: size.get(key, lambda s, v: self.rows[s]["turnover"] or 0)(*x), reverse=True)
-            out.append({"key": key, "title": title, "meaning": meaning, "care": care, "count": len(hits) if night or key not in ("buying", "selling") else None, "symbols": [s for s, _ in hits],
+            out.append({"key": key, "title": title, "meaning": meaning, "care": care, "past": self._past(tested.get(key)), "count": len(hits) if night or key not in ("buying", "selling") else None, "symbols": [s for s, _ in hits],
                         "rows": [{"symbol": s, "name": self.name_of(s), "pct": self.rows[s]["pct"], "text": coach.find_text(key, v)} for s, v in hits[:5]]})
         return out
+
+    @staticmethod
+    def _past(tested: dict[str, Any] | None) -> dict[str, Any] | None:
+        """這種事過去 10 年發生以後，一個月的漲跌；沒有檢驗過就是 None。"""
+        if not tested or not tested["20"]["all"]["times"]:
+            return None
+        month = tested["20"]
+        return {k: month["all"][k] for k in ("times", "mean_pct", "other_pct", "excess_pct")} | {"real": tested["real"], "first": month["design"]["excess_pct"], "second": month["verify"]["excess_pct"]}
 
     def _log(self, day: str) -> list[dict[str, Any]]:
         """這一天自動做完的每一步，時間和檔數都是當時記下的。"""

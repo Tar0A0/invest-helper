@@ -21,7 +21,7 @@ COST_PCT = 0.6  # 買進手續費、賣出手續費與證交稅
 CONDITIONS = {"trend": "長期在上漲", "revenue": "公司生意在成長", "inst": "大機構在買",
               "margin": "借錢買的人沒有變多", "value": "價格不算太貴", "yield": "每年發的現金不少"}
 USED = ("trend",)
-FINDS = {"volume": 2.5, "year": 250, "days": 5, "share": 0.1}  # 自動找特別的事：平常成交量的幾倍、一年幾個交易日、大機構連續幾天、占成交量多少。改了會自動重算
+FINDS = {"volume": 2.5, "year": 250, "days": 5, "share": 0.1, "tie": 1e-9}  # 自動找特別的事：平常成交量的幾倍、一年幾個交易日、大機構連續幾天、占成交量多少、和前高一樣時容許的小數誤差。改了會自動重算
 PASSED, DECIDED = False, "2026-12-27"  # 規則有沒有通過 2022 年以後的檢驗、哪一天決定的。只決定一次，每週重做只更新數字；理由寫在 study.py 開頭
 
 
@@ -156,10 +156,12 @@ class Series:
         if usual and self.bars[i][5] >= usual * FINDS["volume"]:
             out["volume"] = round(self.bars[i][5] / usual, 1)
         year = self.total[i - FINDS["year"] + 1 : i + 1] if i >= FINDS["year"] - 1 else [0.0]
-        if min(year) < max(year) == self.total[i]:
-            out["high"] = True
-        if self.total[i] == min(year) < max(year):
-            out["low"] = True
+        top, bottom, tie = max(year), min(year), 1 + FINDS["tie"]  # 一路乘上來的小數會差一點點，收在和前高一樣的價錢也要算
+        if top > bottom * tie:
+            if self.total[i] * tie >= top:
+                out["high"] = True
+            if self.total[i] <= bottom * tie:
+                out["low"] = True
         # 外資和投信要合起來看：指數換股時常是一邊賣、另一邊接走，只看一邊會誤會
         first, side = i + 1, 0
         while first > 0 and self._flow[first][3] > self._flow[first - 1][3]:

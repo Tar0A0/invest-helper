@@ -1,5 +1,5 @@
 // 今天：先一件要做的事，再看整個股市和我的股票
-import { HORIZONS, api, choices, code, dayName, h, memo, move, num, part, phrases, share, taipeiDay, when, why } from "./ui.js";
+import { HORIZONS, api, choices, code, dayName, h, memo, move, num, part, pct, phrases, share, taipeiDay, when, why } from "./ui.js";
 import { art, icon, lessonCover } from "./icons.js";
 import { chance, hitTimes, range, rangeGuide, spark, widest } from "./charts.js";
 import { closePath, loadPath, track } from "./path.js";
@@ -117,7 +117,7 @@ function scanView(day, scan, finds, log, own, work) {
     if (!f.count) return h("p", { class: "none" }, h("span", {}, f.title), h("span", {}, f.count == null ? "晚上才算得出來" : "這一天沒有"));
     return h("details", { name: "finds", "data-key": `find ${f.key}`, ontoggle: () => light(finds.find((x) => list.querySelector(`[data-key="find ${x.key}"]`)?.open)?.symbols) },
       h("summary", {}, h("b", {}, f.title), mine ? h("span", { class: "tag" }, `你的有 ${mine} 檔`) : null, h("span", { class: "many" }, h("b", {}, num(f.count, 0)), " 檔"), icon("chevron")),
-      h("div", { class: "inside" }, h("p", {}, f.meaning), h("p", { class: "careful" }, icon("care"), f.care),
+      h("div", { class: "inside" }, h("p", {}, f.meaning), h("p", { class: "careful" }, icon("care"), f.care), pastLine(f.past),
         h("ul", {}, f.rows.map((r) => h("li", {}, h("a", { href: `#look/${r.symbol}` }, r.name, " ", h("small", {}, code(r.symbol))), h("span", {}, r.text), move(r.pct)))),
         f.count > f.rows.length && h("p", { class: "quiet" }, `先列 ${f.rows.length} 檔，另外還有 ${num(f.count - f.rows.length, 0)} 檔。`)));
   }));
@@ -127,7 +127,27 @@ function scanView(day, scan, finds, log, own, work) {
       field, h("p", { class: "quiet" }, "一點是一檔股票，紅的漲、綠的跌、灰的沒變。"),
       working, log.length ? why(`它自己做完 ${log.length} 步，看每一步的時間`, h("ol", { class: "log" }, log.map((x) => h("li", {}, h("time", {}, time(x.at)), h("span", {}, x.text), h("span", {}, x.note.replace(/\d+/, (n) => num(Number(n), 0)))))),
         h("p", { class: "quiet" }, "沒有人按按鈕。電腦沒開的日子，下次打開股伴時會補做，所以時間可能比較晚。股價和買賣資料來自證交所、櫃買中心和 Yahoo。")) : null),
-    h("div", {}, list, h("p", { class: "quiet" }, "只列已經發生的事，不是猜漲跌，也不是買進清單。")));
+    h("div", {}, list, h("p", { class: "quiet" }, "只列已經發生的事，不是猜漲跌，也不是買進清單。"), testView(finds)));
+}
+
+// 這些事過去發生以後怎麼了：結果不好也照寫
+const went = (v) => (Math.abs(v) < 0.05 ? "沒漲沒跌" : `${v > 0 ? "漲" : "跌"} ${num(Math.abs(v), 1)}%`);
+function pastLine(p) {
+  if (!p) return h("p", { class: "tested" }, "這一種沒有 10 年的紀錄，還沒檢驗過。");
+  return h("p", { class: "tested" }, h("b", {}, `過去 10 年發生過 ${num(p.times, 0)} 次。`), `隔天買進、放一個月，平均${went(p.mean_pct)}；同一天的其他股票平均${went(p.other_pct)}。`,
+    p.real ? "這個差別不像是運氣，但每一次的結果差很多，買賣費用也還沒扣。" : "這個差別可能只是運氣，不能拿來決定買賣。");
+}
+
+function testView(finds) {
+  const tested = finds.filter((f) => f.past), real = tested.filter((f) => f.past.real);
+  if (!tested.length) return null;
+  return h("div", { class: "verdict10" }, h("p", {}, h("b", {}, real.length ? `用 10 年資料檢驗過 ${tested.length} 種，只有「${real.map((f) => f.title).join("」「")}」之後真的和別的股票不一樣。` : `用 10 年資料檢驗過 ${tested.length} 種，沒有一種能可靠地幫你決定買賣。`)),
+    why("怎麼檢驗的？看每一種的成績", h("div", { class: "scroll", tabindex: "0", role: "group", "aria-label": "自動找到的事的 10 年成績表格" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["多漲幾 %", "前 5 年", "後 5 年", "通過"].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, tested.map((f) => h("tr", {}, h("th", { scope: "row" }, f.title), h("td", {}, pct(f.past.first)), h("td", {}, pct(f.past.second)), h("td", {}, f.past.real ? "有" : "沒有")))))),
+      h("p", {}, "「多漲」是發生這件事的股票，隔天開盤買進、放 20 個交易日，比同一天的其他股票平均多漲幾 %。負的就是比較差。前 5 年是 2017 到 2021 年，後 5 年是 2022 年以後。"),
+      h("p", {}, "兩段時間都要同方向，而且不像是運氣，才算通過。這個標準在看到結果以前就寫好了，沒有為了成績改門檻。"),
+      h("p", {}, "檢驗用的是每年成交最多的 60 檔，包含後來下市的。畫面上看的是 200 檔，規模較小的公司結果可能不一樣。同一檔連續幾天發生，就算幾次。")));
 }
 
 // 「僅供參考」和測出來的準確度一定跟在數字旁邊

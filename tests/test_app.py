@@ -259,6 +259,11 @@ class ScheduleTest(AppCase):
         self.assertEqual((len(today["scan"]), [r["symbol"] for r in finds["volume"]["rows"]], finds["volume"]["rows"][0]["text"]), (today["analysed"], ["1105.TW"], "平常的 4.0 倍"))
         self.assertEqual((finds["warned"]["symbols"], finds["warned"]["rows"][0]["text"]), (["1106.TW", "1159.TW"], "處置股票"))
         self.assertEqual((finds["buying"]["count"], finds["selling"]["count"]), (None, None))  # 法人資料晚上才公布
+        month = self.service.study["finds"]["volume"]["20"]
+        self.assertEqual((finds["volume"]["past"]["times"], finds["volume"]["past"]["first"], finds["warned"]["past"]), (month["all"]["times"], month["design"]["excess_pct"], None))
+        with patch.dict(self.service.study):  # 舊的檢驗檔沒有這一段，畫面照樣要能打開
+            del self.service.study["finds"]
+            self.assertEqual({f["key"]: f["past"] for f in self.service.today()["finds"]}["volume"], None)
         self.assertEqual([x["text"] for x in today["log"]], ["抓下整個股市的收盤行情", "分析成交最多的股票"])
 
         self.service._finish("chips", "2026-12-23")  # 抓到了但還沒重算完，不能說「這一天沒有」

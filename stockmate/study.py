@@ -26,6 +26,9 @@
   真的有差別 = 20 個交易日後，2017 到 2021 年和 2022 年以後兩段都同方向，而且兩段都 |t| ≥ 2、都至少有 30 天發生過。5 和 60 天只列出來，不拿來下結論。
   看結果以前照 Antigravity 的審查改了兩處：比較對象不含發生這件事的股票自己；事件不是天天有，t 值照真正相隔的交易日算。
   注意與處置股票沒有 10 年的名單，不檢驗。不論結果好壞都照樣顯示，也不會因此改變示範帳戶的買賣。
+  2026-12-28 的結果：5 種都沒通過（FOUND_REAL 是空的）。最接近的是一年新高：平均多 2.1%，兩段的 t 是 1.97 和 2.10，
+  差一點點；拿掉貢獻最多的 3 檔就剩 1.3%。第一次跑時程式拿四捨五入的 t（1.98 變 2.0）去比，誤判成通過，改成用原始的 t 比。
+  和規則一樣只決定一次，每週重做只更新數字，不會在門檻邊緣翻來翻去。
 - t 值以日期為單位（同一天的股票一起漲跌，只算一筆），重疊的期間用 Newey-West 修正，範圍取天數的兩倍。
 """
 
@@ -52,6 +55,7 @@ RESULT = Path(__file__).with_name("study.json")
 STEP, TOP = 5, 60
 TEST_YEAR, VERIFY = 2019, "2022-01-01"
 LEARNING_RATE = 0.05
+FOUND_REAL: tuple[str, ...] = ()  # 自動找到的事，哪幾種通過檢驗。2026-12-28 決定
 
 
 # ------------------------------------------------------------ 統計
@@ -283,7 +287,7 @@ def aftermath(rows: list[dict], key: str, h: int, calendar: list[str]) -> dict:
         return {"times": 0, "days": 0, "mean_pct": None, "up_pct": None, "other_pct": None, "other_up_pct": None, "excess_pct": None, "t": 0.0}
     mean, up, other, other_up = (statistics.fmean(c) for c in zip(*pairs.values()))
     gap, t = clustered({d: [p[0] - p[2]] for d, p in pairs.items()}, h, calendar)
-    return {"times": times, "days": len(pairs), "mean_pct": round(mean, 2), "up_pct": round(up), "other_pct": round(other, 2), "other_up_pct": round(other_up), "excess_pct": round(gap, 2), "t": round(t, 1)}
+    return {"times": times, "days": len(pairs), "mean_pct": round(mean, 2), "up_pct": round(up), "other_pct": round(other, 2), "other_up_pct": round(other_up), "excess_pct": round(gap, 2), "t": t}  # t 要拿來比門檻，存檔前才四捨五入
 
 
 def really(design: dict, verify: dict) -> bool:
@@ -295,7 +299,9 @@ def find_study(rows: dict[int, list[dict]], calendar: list[str]) -> dict[str, di
     for key in ("volume", "high", "low", "buying", "selling"):
         spans = {str(h): {"all": aftermath(r, key, h, calendar), "design": aftermath([x for x in r if x["known"] < VERIFY], key, h, calendar), "verify": aftermath([x for x in r if x["day"] >= VERIFY], key, h, calendar)}
                  for h, r in rows.items()}
-        out[key] = spans | {"real": really(spans["20"]["design"], spans["20"]["verify"])}
+        if (now := really(spans["20"]["design"], spans["20"]["verify"])) != (key in FOUND_REAL):
+            print(f"注意：照這次的數字，{key} {'有' if now else '沒有'}差別，和 study.FOUND_REAL 不一樣", file=sys.stderr)
+        out[key] = {h: {span: x | {"t": round(x["t"], 2)} for span, x in one.items()} for h, one in spans.items()} | {"real": key in FOUND_REAL}
     return out
 
 

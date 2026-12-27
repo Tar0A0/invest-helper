@@ -153,6 +153,11 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(look(put(last, bottom * 0.5)), {"low": True})
         paid = put(last, max(x[4] for x in b[:last]) * 0.99)
         self.assertEqual(look(paid, dividends={days[last]: top * 0.1}), {"high": True})  # 除息那天股價變低，含股利其實是新高
+        peak = max(range(150, last), key=lambda k: b[k][4])
+        same = Series(inputs(b=put(last, b[peak][4]), chips=quiet))
+        for off in (1 - 1e-13, 1, 1 + 1e-13):  # 和前高同價，不能因為小數誤差有時算、有時不算
+            same.total[last] = max(same.total[150:last]) * off
+            self.assertEqual(same.finds(last), {"high": True})
         middle = put(last, (top + bottom) / 2)
         for n, foreign, expected in ((5, 600_000, {"buying": [5, 10]}), (4, 600_000, {}), (5, 500_000, {}), (6, -1_100_000, {"selling": [6, 24]})):
             self.assertEqual(look(middle, chips=quiet | {d: (foreign, -100_000) for d in days[-n:]}), expected)
@@ -561,13 +566,18 @@ class StudyTest(unittest.TestCase):
             return out
         for effect, real in ((2, True), (-2, True), (0, False)):
             sample = rows(effect)
-            got = study.find_study({20: sample}, days)
-            self.assertEqual(got["volume"]["real"], real, effect)
+            with patch("sys.stderr"):
+                got = study.find_study({20: sample}, days)
+            month = got["volume"]["20"]
+            self.assertEqual(study.really(month["design"], month["verify"]), real, effect)
+            self.assertFalse(got["volume"]["real"])  # 只決定一次，之後的數字不會改變結論
             self.assertAlmostEqual(got["volume"]["20"]["all"]["excess_pct"], effect, delta=0.4)
             self.assertFalse(got["low"]["real"])  # 只在前一段發生過，不算數
             self.assertEqual((got["high"]["20"]["all"]["times"], got["high"]["real"]), (0, False))
         self.assertFalse(study.really({"t": 3.0, "days": 99}, {"t": -3.0, "days": 99}))
         self.assertTrue(study.really({"t": -2.0, "days": 30}, {"t": -2.1, "days": 30}))
+        self.assertFalse(study.really({"t": 1.98, "days": 99}, {"t": 2.5, "days": 99}))  # 四捨五入會變 2.0，但沒有達到
+        self.assertNotIn(study.aftermath(rows(0), "volume", 20, days)["t"], (0.0, round(study.aftermath(rows(0), "volume", 20, days)["t"], 2)))
         self.assertFalse(study.really({"t": -2.0, "days": 29}, {"t": -2.1, "days": 30}))
 
     def test_t_value_knows_the_real_distance_between_days(self):
