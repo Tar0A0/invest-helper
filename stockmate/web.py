@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from stockmate import llm
+from stockmate import game, llm
 from stockmate.service import ROOT, UPDATED, Service
 from stockmate.store import Store
 
@@ -38,6 +38,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
         "/api/search": lambda q: service.search(q.get("q")),
         "/api/lessons": lambda q: service.lessons(),
         "/api/scam": lambda q: service.scam(),
+        "/api/game": lambda q: game.deal(q.get("kind")),
         "/api/plan": lambda q: service.plan(),
         "/api/practice": lambda q: service.practice_view(),
         "/api/sectors": lambda q: service.sectors(),

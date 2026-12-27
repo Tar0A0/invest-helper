@@ -20,7 +20,7 @@ AI 說明和問答是選用的：安裝 [Ollama](https://ollama.com) 後執行 `
 
 - **今天**：今天該做的一件事、整個股市漲跌家數、你的股票的漲跌估計、收盤重點、AI 示範帳戶做了什麼。
 - **學習**：8 課，每課約 3 分鐘加 3 題小測驗。另有假投資群組的演練：用假錢走一遍騙局，結束後逐句指出陷阱。
-- **練習**：10 萬元假錢，用真實股價買賣，手續費、稅和股利都算進去，並和 AI 示範帳戶、只買 0050 比較。
+- **練習**：最上面是時光機遊戲，隨機抽一段真實的兩年，每 4 週決定買、放著或賣光，玩完才揭曉是哪幾年、哪一檔。下面是 10 萬元假錢，用今天的真實股價買賣，手續費、稅和股利都算進去，並和 AI 示範帳戶、只買 0050 比較。
 - **看股票**：分 5 步看一檔股票：公司、獲利、貴不貴、漲跌、買不買。
 - **我的計畫**：回答 5 題，算出每月買多少 ETF、最多可能賠多少；也看得到過去 10 年的檢驗結果，和估計準不準。
 
@@ -66,6 +66,7 @@ python -X utf8 -m unittest discover -s tests          全部測試，約一分�
 python -X utf8 -m tests.ai_exam                       本機 AI 的考卷，要先開 Ollama
 python -X utf8 -m stockmate.research                  下載或補上 10 年研究資料，第一次約 5 小時，可以中斷接續
 python -X utf8 -m stockmate.study                     用研究資料重做檢驗，寫入 stockmate/study.json
+python -X utf8 -m stockmate.game                      用研究資料重做時光機的股價，寫入 stockmate/game.json
 ```
 
 買賣規則是否通過只決定一次（`stockmate/rules.py` 的 `USED`、`PASSED`、`DECIDED`），每週重做只更新數字，標準寫在 `stockmate/study.py` 開頭。

@@ -1112,7 +1112,7 @@ class WebTest(AppCase):
     def test_every_page_has_its_data(self):
         port = self.serve()
         self.assertEqual({len(w["spark"]) for w in self.service.live()["watchlist"]}, {0})
-        for path in ("live", "today", "lessons", "scam", "plan", "practice", "sectors", "proof", "search?q=0050"):  # 資料庫還是空的
+        for path in ("live", "today", "lessons", "scam", "game?kind=mystery", "plan", "practice", "sectors", "proof", "search?q=0050"):  # 資料庫還是空的
             status, text = self.call(port, "GET", f"/api/{path}")
             self.assertEqual(status, 200, (path, text))
         today = json.loads(self.call(port, "GET", "/api/today")[1])
@@ -1123,6 +1123,7 @@ class WebTest(AppCase):
         self.assertEqual(get("today")["mine"][0]["spark"], [b[4] for b in ALL["0050.TW"] if b[0] <= "2026-12-23"][-30:])
         self.assertNotIn("{{", json.dumps(get("lessons")))
         self.assertNotIn("model", get("proof"))
+        self.assertEqual(self.call(port, "GET", "/api/game?kind=x")[0], 400)
         self.assertEqual(get("sectors")["sectors"][0]["name"], "水泥工業")
         self.assertEqual(len(get("sector?name=%E6%B0%B4%E6%B3%A5%E5%B7%A5%E6%A5%AD&market=TW")), 63)
         self.assertEqual([x["symbol"] for x in get("search?q=2330")], ["2330.TW"])

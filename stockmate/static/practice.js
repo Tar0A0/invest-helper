@@ -2,11 +2,13 @@
 import { action, api, choices, code, counter, digitsOf, finder, h, isEtf, messageLine, move, num, part, run, say, when, why, yuan } from "./ui.js";
 import { art, icon } from "./icons.js";
 import { lines } from "./charts.js";
+import * as game from "./game.js";
 
 const START = 100000;
 
 export async function open(arg, getLive) {
   const [symbol, side] = arg.split("/");
+  if (symbol === "game") return game.open(side);
   const [first, stock] = await Promise.all([api("/api/practice"), symbol ? lookup(symbol, getLive()) : null]);
   let data = first;
   const parts = { account: part(accountView), waiting: part((orders) => waitingView(orders, reload)), holding: part(holdingView), compare: part(compareView), history: part(historyView) };
@@ -22,7 +24,8 @@ export async function open(arg, getLive) {
   const [account, waiting, holding, compare, history] = draw();
   const root = h("div", { class: "page practice" },
     h("p", { class: "fakebar" }, h("span", { class: "tag fake" }, icon("practice"), "假錢"), "錢是假的，股價是真的，放心按"),
-    h("div", { class: "purse" }, h("h1", { tabindex: "-1", "data-short": "練習" }, "練習買賣"), account),
+    !symbol && game.invite(),
+    h("div", { class: "purse" }, h("h1", { tabindex: "-1", "data-short": "練習" }, symbol ? "練習買賣" : "用今天的股價練習"), account),
     h("div", { class: "row" }, h("div", { class: "side" }, form, history), h("div", { class: "side" }, waiting, holding, compare)));
   return {
     node: root,
