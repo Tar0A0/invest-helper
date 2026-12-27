@@ -1,0 +1,356 @@
+"""10 年檢驗：訓練漲跌幅模型、檢查買賣規則，並用買賣引擎回推示範帳戶。結果寫進 study.json。
+
+    python -X utf8 -m stockmate.study [資料夾]      不給資料夾：讀 data/research.db，寫 stockmate/study.json；
+                                                    給資料夾：先補上新資料，再寫進那個資料夾
+
+以下作法在看結果以前就寫定：
+- 每年的股票名單是前一年 12 月成交最多的 60 檔（含後來下市的）。只用股票在名單裡的那幾年，不挑事後的贏家。
+- 收盤後決定，隔天開盤成交，費用與稅都算。下市的股票算到最後一個交易日。
+- 漲跌模型：每年只用「當年以前就知道結果」的資料訓練，2019 年起計分，每 5 個交易日取樣一次。
+  壓縮強度 = 80 × 天數 ÷ 訓練天數：假設單一資料和未來漲跌的相關約 0.05，而且股票大多一起漲跌，獨立的樣本很少。
+  通過 = 平均差距比「猜 0%」和「猜過去平均」都小，而且方向猜對率高於「一律猜漲」，t ≥ 2。
+- 規則：六個條件各看「符合的股票」比「同一天全部股票」之後 20 天多賺多少，2017 到 2021 年多賺而且 t ≥ 1 才留下（都沒有就只留走勢）。
+  通過 = 2022 年起「進場」的股票平均贏過同一天全部股票（t ≥ 2，排除運氣），而且只照規則買股票的帳戶
+  報酬贏過只買 0050，或「年化報酬 ÷ 最大跌幅」有 0050 的 1.5 倍以上。
+- 例外：漲跌模型在第一次試算後改過結構（誤差分布改用當時的全部訓練資料、平常的漲跌不隨波動放大、0050 的誤差
+  分開算），原因是 2019 年只靠 2018 一年的誤差會整批偏低。之後沒有再依測試成績調整。
+- t 值以日期為單位（同一天的股票一起漲跌，只算一筆），重疊的期間用 Newey-West 修正，範圍取天數的兩倍。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import statistics
+import sys
+from bisect import bisect_left
+from collections import defaultdict
+from datetime import date
+from pathlib import Path
+
+from stockmate import engine, research
+from stockmate.forecast import FEATURES, HORIZONS, features, outlook, standardise, worst_drop
+from stockmate.market import INDEX
+from stockmate.rules import AVOID, CONDITIONS, COST_PCT, ENTER, USED, Series
+from stockmate.store import Store
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+RESULT = Path(__file__).with_name("study.json")
+STEP, TOP = 5, 60
+TEST_YEAR, VERIFY = 2019, "2022-01-01"
+
+
+# ------------------------------------------------------------ 統計
+
+
+def clustered(by_day: dict[str, list[float]], h: int) -> tuple[float, float]:
+    """（每天平均值的平均, t 值）"""
+    x = [statistics.fmean(v) for _, v in sorted(by_day.items())]
+    if len(x) < 10:
+        return (statistics.fmean(x) if x else 0.0), 0.0
+    mean, n, lags = statistics.fmean(x), len(x), 2 * h // STEP
+    d = [v - mean for v in x]
+    var = math.sumprod(d, d) + 2 * sum((1 - k / (lags + 1)) * math.sumprod(d[k:], d[:-k]) for k in range(1, min(lags, n - 1) + 1))
+    return mean, mean / math.sqrt(var) * n if var > 1e-12 else 0.0
+
+
+def quantiles(values: list[float], n: int = 100) -> list[float]:
+    ordered = sorted(values)
+    out = []
+    for q in range(n + 1):
+        k = (len(ordered) - 1) * q / n
+        i = int(k)
+        out.append(ordered[i] + (ordered[min(i + 1, len(ordered) - 1)] - ordered[i]) * (k - i))
+    return out
+
+
+def solve(a: list[list[float]], b: list[float]) -> list[float]:
+    """解線性方程組（高斯消去）。"""
+    m = [row + [v] for row, v in zip(a, b)]
+    n = len(m)
+    for i in range(n):
+        p = max(range(i, n), key=lambda r: abs(m[r][i]))
+        m[i], m[p] = m[p], m[i]
+        for r in range(i + 1, n):
+            f = m[r][i] / m[i][i]
+            m[r] = [x - f * y for x, y in zip(m[r], m[i])]
+    out = [0.0] * n
+    for i in reversed(range(n)):
+        out[i] = (m[i][n] - sum(m[i][k] * out[k] for k in range(i + 1, n))) / m[i][i]
+    return out
+
+
+# ------------------------------------------------------------ 漲跌模型
+
+
+def outcome(s: Series, i: int, h: int, end: str) -> int | None:
+    """h 天後的位置；已下市就用最後一個交易日，還沒到期是 None。"""
+    if i + h < len(s.days):
+        return i + h
+    last = len(s.days) - 1
+    return last if i < last and (date.fromisoformat(end) - date.fromisoformat(s.days[-1])).days > 20 else None
+
+
+def samples(s: Series, sampled: set[str], universe: dict[int, set[str]], end: str) -> dict[int, list[dict]]:
+    out: dict[int, list[dict]] = {h: [] for h in HORIZONS}
+    for i, day in enumerate(s.days):
+        if i < 60 or day not in sampled or s.symbol not in universe.get(int(day[:4]), ()):
+            continue
+        x = features(s, i)
+        for h in HORIZONS:
+            j = outcome(s, i, h, end)
+            if j is not None:
+                move = s.total[j] / s.total[i]
+                out[h].append({"day": day, "symbol": s.symbol, "x": x, "sigma": s.sigma(i, h), "actual": (move - 1) * 100,
+                               "move": math.log(move), "known": s.days[j]})
+    return out
+
+
+def drift(rows: list[dict]) -> float:
+    """平常的漲跌（對數）。用波動加權：震盪大的時候雜訊多，參考價值比較低。"""
+    weight = [r["sigma"] ** -2 for r in rows]
+    return math.sumprod(weight, [r["move"] for r in rows]) / sum(weight)
+
+
+def fit(rows: list[dict], h: int) -> dict:
+    """嶺迴歸：係數往 0 壓縮，訓練資料越少壓得越多。"""
+    mean, sd = [], []
+    for column in zip(*(r["x"] for r in rows)):
+        known = [v for v in column if v is not None]
+        mean.append(statistics.fmean(known) if known else 0.0)
+        spread = math.sqrt(sum((v - mean[-1]) ** 2 for v in known) / max(len(known), 1))
+        sd.append(spread if spread > 1e-9 else 1.0)  # 全部一樣的資料沒有參考價值，不能拿來當除數
+    base = drift(rows)
+    y = [max(-4.0, min(4.0, (r["move"] - base) / r["sigma"])) for r in rows]
+    design = [[1.0] * len(rows)] + [list(c) for c in zip(*(standardise(r["x"], mean, sd) for r in rows))]
+    gram = [[math.sumprod(a, b) for b in design] for a in design]
+    penalty = 80 * h / (len({r["day"] for r in rows}) * STEP) * len(rows)
+    for k in range(1, len(design)):
+        gram[k][k] += penalty
+    return {"mean": mean, "sd": sd, "coef": solve(gram, [math.sumprod(c, y) for c in design])[1:], "intercept": base}
+
+
+def train(rows: list[dict], funds: list[dict], h: int) -> dict:
+    """係數只用個股訓練；平常的漲跌和誤差的分布分成個股與 ETF（0050）兩組，因為一籃子股票比單一股票平穩。"""
+    model = fit(rows, h)
+
+    def group(part: list[dict]) -> dict:
+        base = drift(part)
+        return {"intercept": base, "resid": quantiles([(r["move"] - base) / r["sigma"] - math.sumprod(model["coef"], standardise(r["x"], model["mean"], model["sd"]))
+                                                       for r in part])}
+
+    return model | group(rows) | {"etf": group(funds)}
+
+
+def walk_forward(rows: list[dict], funds: list[dict], h: int) -> tuple[list[dict], list[dict]]:
+    """每年用以前就知道結果的資料訓練，估計當年。回傳（個股, 0050）的每筆估計。"""
+    stocks, etf = [], []
+    for year in range(TEST_YEAR, int(rows[-1]["day"][:4]) + 1):
+        past, past_funds = ([r for r in part if r["known"] < f"{year}-01-01"] for part in (rows, funds))
+        model, average = train(past, past_funds, h), statistics.fmean(r["actual"] for r in past)
+        for part, out, m in ((rows, stocks, model), (funds, etf, model | model["etf"])):
+            out += [r | outlook(r["x"], r["sigma"], m) | {"average": average} for r in part if r["day"][:4] == str(year)]
+    return stocks, etf
+
+
+def inside(p: dict) -> bool:
+    return p["low_pct"] <= p["actual"] <= p["high_pct"]
+
+
+def score(predicted: list[dict], h: int) -> dict:
+    n = len(predicted)
+    share = lambda test: sum(map(test, predicted)) / n * 100
+    error = lambda guess: statistics.fmean(abs(p["actual"] - guess(p)) for p in predicted)
+    right = lambda p: (p["est_pct"] > 0) == (p["actual"] > 0)
+    better = defaultdict(list)
+    for p in predicted:
+        better[p["day"]].append(right(p) - (p["actual"] > 0))
+    out = {"from": predicted[0]["day"], "to": predicted[-1]["day"], "n": n, "direction_pct": share(right), "always_up_pct": share(lambda p: p["actual"] > 0),
+           "mae_pct": error(lambda p: p["est_pct"]), "zero_mae_pct": error(lambda p: 0.0), "mean_mae_pct": error(lambda p: p["average"]),
+           "hit_pct": share(inside), "t": clustered(better, h)[1]}
+    out["passed"] = out["mae_pct"] < min(out["zero_mae_pct"], out["mean_mae_pct"]) and out["direction_pct"] > out["always_up_pct"] and out["t"] >= 2
+    return {k: round(v, 2) if isinstance(v, float) else v for k, v in out.items()}
+
+
+# ------------------------------------------------------------ 買賣規則
+
+
+def rule_rows(s: Series, sampled: set[str], universe: dict[int, set[str]], end: str) -> list[dict]:
+    """每個取樣日的判斷，和隔天開盤買進、20 天後收盤賣出的報酬 %（已扣費用與稅）。"""
+    out = []
+    for i, day in enumerate(s.days):
+        if day not in sampled or s.symbol not in universe.get(int(day[:4]), ()) or not (verdict := s.verdict(i)):
+            continue
+        j = outcome(s, i, 20, end)
+        if j is not None and j > i + 1:
+            gain = s.total[j] / s.total[i + 1] * s.close[i + 1] / s.bars[i + 1][1]
+            out.append({"day": day, "known": s.days[j], "verdict": verdict, "ret": (gain - 1) * 100 - COST_PCT} | {k: s.condition(k, i) for k in CONDITIONS})
+    return out
+
+
+def excess(rows: list[dict], chosen, among=lambda r: True) -> tuple[float, float]:
+    """符合條件的股票，比同一天全部股票多賺幾 %（平均, t 值）。"""
+    days: dict[str, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for r in rows:
+        if among(r):
+            days[r["day"]][0].append(r["ret"])
+            if chosen(r):
+                days[r["day"]][1].append(r["ret"])
+    return clustered({d: [statistics.fmean(some) - statistics.fmean(every)] for d, (every, some) in days.items() if some}, 20)
+
+
+def rule_period(rows: list[dict]) -> dict:
+    out: dict = {"from": min(r["day"] for r in rows), "to": max(r["day"] for r in rows)}
+    for key, picked in (("enter", [r for r in rows if r["verdict"] == ENTER]), ("avoid", [r for r in rows if r["verdict"] == AVOID]), ("all", rows)):
+        out[key] = {"days": len(picked)}
+        if picked:
+            out[key] |= {"mean_pct": round(statistics.fmean(r["ret"] for r in picked), 2), "up_pct": round(sum(r["ret"] > 0 for r in picked) / len(picked) * 100)}
+        if key != "all":
+            mean, t = excess(rows, lambda r: r["verdict"] == key)
+            out[key] |= {"excess_pct": round(mean, 2), "t": round(t, 1)}
+    return out
+
+
+# ------------------------------------------------------------ 回推帳戶
+
+
+def replay(series: dict[str, Series], universe: dict[int, set[str]], start: str, end: str, **plan) -> dict:
+    """一天一天跑：昨天收盤後決定的單在今天開盤成交，收盤後再決定明天的單。和示範帳戶用同一套程式。"""
+    calendar = [d for d in series[INDEX].days if start <= d <= end]
+    at = {symbol: {d: i for i, d in enumerate(s.days)} for symbol, s in series.items()}
+    state, trades, orders, curve = engine.state([]), [], [], []
+    prices: dict[str, float] = {}
+    paid: list[tuple] = []
+
+    def trade(order: dict, price: float, day: str) -> None:
+        if t := engine.settle(state, order, price, day):
+            engine.apply_trade(state, t)
+            trades.append(t)
+
+    for day in calendar:
+        for symbol in list(state["positions"]):
+            i = at[symbol].get(day)
+            if i is not None and series[symbol].cash[i]:
+                paid.append((day, symbol, "cash", series[symbol].cash[i]))
+                engine.apply_event(state, paid[-1])
+        for order in orders:
+            i = at[order["symbol"]].get(day)
+            if i is not None and (price := engine.fill(order, series[order["symbol"]].bars[i])):
+                trade(order, price, day)
+        candidates = []
+        for symbol in (universe.get(int(day[:4]), set()) if plan["rules_passed"] else set()) | set(state["positions"]) | {engine.ETF}:
+            s, i = series.get(symbol), at.get(symbol, {}).get(day)
+            if s is None:
+                continue
+            if i is None:
+                if s.days[-1] < day and symbol in state["positions"]:  # 下市：用最後的價格結清
+                    trade({"symbol": symbol, "side": "sell", "shares": state["positions"][symbol]["shares"], "reason": "股票下市，用最後成交價結清"}, s.close[-1], day)
+                continue
+            prices[symbol] = s.close[i]
+            if symbol != engine.ETF and (verdict := s.verdict(i)):
+                candidates.append({"symbol": symbol, "verdict": verdict, "turnover": s.turnover[i]}
+                                  | ({"stop": s.stop_price(i), "max_position_pct": s.max_position_pct(i)} if verdict == ENTER else {}))
+        candidates.sort(key=lambda c: (-c["turnover"], c["symbol"]))  # 條件都符合的，先選成交最多的
+        orders = engine.demo_orders(state, day, prices, candidates=candidates, **plan)
+        curve.append((day, engine.total(state, prices)))
+    values = [engine.START_CASH] + [v for _, v in curve]
+    return {"return_pct": round((values[-1] / values[0] - 1) * 100, 1), "drawdown_pct": worst_drop(values, [start, *calendar])["pct"],
+            "trades": trades, "events": paid, "curve": curve, "state": state}
+
+
+ETF_ONLY = {"plan_share": 100, "rules_passed": False, "etf_months": 1}  # 第一天全部買 0050，股利也再買進
+RULES_ONLY = {"plan_share": 100, "rules_passed": True, "stocks_max_pct": 100, "max_stocks": 10}
+
+
+def rules_pass(t: float, rules: dict, etf: dict, years: float) -> bool:
+    def per_drop(r: dict) -> float:
+        return ((1 + r["return_pct"] / 100) ** (1 / years) - 1) * 100 / max(r["drawdown_pct"], 1.0)
+
+    return t >= 2 and rules["return_pct"] > 0 and (rules["return_pct"] > etf["return_pct"] or per_drop(rules) >= 1.5 * per_drop(etf))
+
+
+# ------------------------------------------------------------ 主程式
+
+
+def study(series: dict[str, Series], universe: dict[int, set[str]]) -> dict:
+    index, etf = series[INDEX], series[engine.ETF]
+    end, sampled = index.days[-1], set(index.days[::STEP])
+    start = f"{min(universe)}-01-01"
+    picked = [s for symbol, s in series.items() if any(symbol in u for u in universe.values())]
+
+    model, tests = {}, {}
+    by_stock = [samples(s, sampled, universe, end) for s in picked]
+    funds = samples(etf, sampled, dict.fromkeys(universe, {engine.ETF}), end)
+    short = lambda values: [float(f"{v:.6g}") for v in values]
+    for h in HORIZONS:
+        rows = sorted((r for one in by_stock for r in one[h]), key=lambda r: (r["day"], r["symbol"]))
+        stock_score, etf_score = (score(part, h) for part in walk_forward(rows, funds[h], h))
+        final = train(rows, funds[h], h)
+        tests[str(h)] = stock_score | {"etf": etf_score}
+        model[str(h)] = {k: short(final[k]) for k in ("mean", "sd", "coef", "resid")} | {
+            "intercept": final["intercept"], "passed": stock_score["passed"],
+            "etf": {"intercept": final["etf"]["intercept"], "resid": short(final["etf"]["resid"]), "passed": etf_score["passed"]}}
+
+    rows = [r for s in picked for r in rule_rows(s, sampled, universe, end)]
+    design, verify = [r for r in rows if r["known"] < VERIFY], [r for r in rows if r["day"] >= VERIFY]
+    conditions = []
+    for key, title in CONDITIONS.items():
+        (a, ta), (b, tb) = (excess(part, lambda r: r[key], lambda r: r[key] is not None) for part in (design, verify))
+        conditions.append({"key": key, "title": title, "design_excess_pct": round(a, 2), "design_t": round(ta, 1),
+                           "verify_excess_pct": round(b, 2), "verify_t": round(tb, 1), "used": key in USED})
+    keep = tuple(c["key"] for c in conditions if c["design_excess_pct"] > 0 and c["design_t"] >= 1) or ("trend",)
+    if keep != USED:
+        print(f"注意：照 2017 到 2021 年的結果應該留下 {keep}，但 rules.USED 是 {USED}", file=sys.stderr)
+    before, after = rule_period(design), rule_period(verify)
+    rules_new, etf_new = (replay(series, universe, VERIFY, end, **plan) for plan in (RULES_ONLY, ETF_ONLY))
+    years = (date.fromisoformat(end) - date.fromisoformat(VERIFY)).days / 365.25
+    passed = rules_pass(after["enter"]["t"], rules_new, etf_new, years)
+
+    demo, only, rules = (replay(series, universe, start, end, **plan) for plan in ({"plan_share": 100, "rules_passed": passed}, ETF_ONLY, RULES_ONLY))
+    gain = lambda v: round((v / engine.START_CASH - 1) * 100, 1)
+    curve = [[a[0], gain(a[1]), gain(b[1]), gain(c[1])] for a, b, c in zip(demo["curve"], only["curve"], rules["curve"])]
+    brief = lambda r: {"return_pct": r["return_pct"], "drawdown_pct": r["drawdown_pct"], "trades": len(r["trades"])}
+    first = bisect_left(etf.days, start)
+    drop = worst_drop(etf.total[first:], etf.days[first:])
+    span = (date.fromisoformat(etf.days[-1]) - date.fromisoformat(etf.days[first])).days / 365.25
+    return {
+        "to": end, "from": curve[0][0], "stocks": len(picked), "delisted": sum((date.fromisoformat(end) - date.fromisoformat(s.days[-1])).days > 20 for s in picked),
+        "model": model, "forecast_test": tests,
+        "rules": {"conditions": conditions, "design": before, "verify": after | {"rules": brief(rules_new), "etf": brief(etf_new)}, "passed": passed},
+        "replay": {"from": curve[0][0], "to": end, "stocks_used": passed, "demo": brief(demo), "etf": brief(only), "rules": brief(rules),
+                   "curve": curve[:: math.ceil(len(curve) / 199)] + ([curve[-1]] if (len(curve) - 1) % math.ceil(len(curve) / 199) else [])},
+        "etf": {"worst_drop_pct": drop["pct"], "worst_from": drop["from"], "worst_to": drop["to"], "years": round(span),
+                "avg_year_pct": round(((etf.total[-1] / etf.total[first]) ** (1 / span) - 1) * 100, 1)},
+    }
+
+
+def load(store: Store) -> tuple[dict[str, Series], dict[int, set[str]]]:
+    universe: dict[int, set[str]] = defaultdict(set)
+    for r in store.rows("SELECT year, symbol FROM universe"):
+        universe[r["year"]].add(r["symbol"])
+    symbols = {INDEX, engine.ETF}.union(*universe.values())
+    series = {symbol: Series(store.inputs(symbol)) for symbol in sorted(symbols)}
+    return {symbol: s for symbol, s in series.items() if s.days}, dict(universe)
+
+
+def main(data: Path | None = None) -> None:
+    source = (data or DATA) / "research.db"
+    if not source.exists():
+        sys.exit(f"找不到 {source}，請先執行 python -X utf8 -m stockmate.research 下載 10 年資料")
+    if data:  # 程式每週自動重做：先補上新的交易日
+        try:
+            research.main(data)
+        except (OSError, RuntimeError, ValueError, SystemExit) as e:
+            print(f"沒有補到新資料，先用上次的：{e}", file=sys.stderr)
+    series, universe = load(Store(source))
+    if INDEX not in series or engine.ETF not in series or len(series) < 50:
+        sys.exit(f"{source} 的資料還不完整（只有 {len(series)} 檔），保留上次的結果")
+    result = json.dumps(study(series, universe), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    path = data / "study.json" if data else RESULT
+    temp = path.with_suffix(".tmp")
+    temp.write_text(result, encoding="utf-8")
+    temp.replace(path)  # 中途關掉也不會留下寫到一半的檔案
+
+
+if __name__ == "__main__":
+    main(*map(Path, sys.argv[1:2]))
