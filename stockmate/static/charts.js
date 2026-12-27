@@ -125,9 +125,10 @@ const xLabels = (days, x, y, room) => {
   const n = Math.max(2, Math.min(5, Math.floor(room / 110)));
   const starts = days.map((d, i) => [d.slice(0, 4), i]).filter(([year], i) => i && year !== days[i - 1].slice(0, 4));
   if (starts.length > 2) return starts.filter((_, k) => k % Math.ceil(starts.length / n) === 0).map(([year, i]) => svg("text", { class: "axis", x: x(i), y, "text-anchor": "middle" }, `${year} 年`));
+  const long = new Date(days.at(-1)) - new Date(days[0]) > 330 * 864e5; // 快一年以上，只寫月和日會分不出是哪一年
   return Array.from({ length: n }, (_, k) => {
-    const i = Math.round((k / (n - 1)) * (days.length - 1)), [, month, day] = days[i].split("-");
-    return svg("text", { class: "axis", x: x(i), y, "text-anchor": k === 0 ? "start" : k === n - 1 ? "end" : "middle" }, `${Number(month)}/${Number(day)}`);
+    const i = Math.round((k / (n - 1)) * (days.length - 1)), [year, month, day] = days[i].split("-");
+    return svg("text", { class: "axis", x: x(i), y, "text-anchor": k === 0 ? "start" : k === n - 1 ? "end" : "middle" }, long ? `${year}/${Number(month)}` : `${Number(month)}/${Number(day)}`);
   });
 };
 
