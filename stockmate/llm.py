@@ -9,10 +9,11 @@ import ctypes
 import json
 import os
 import re
+import subprocess
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -34,12 +35,16 @@ SYSTEM = """你是股伴，用台灣的繁體中文和從來沒買過股票的�
 不用專有名詞，非用不可就馬上用一句白話解釋。"""
 EXPLAIN = "請用新手聽得懂的話，說明這一檔現在能不能買、最主要的原因，和要小心什麼。"
 DIGEST = """請寫這天收盤的重點給新手看，100 到 150 字，兩小段。
-第一段說加權指數收在幾點、漲跌幾 %（% 不要寫成點），以及漲的公司多還是跌的多。第二段說「我的股票」裡有寫「有變化」的事；沒有的話，就說你的股票沒有要處理的事。
+第一段說加權指數收在幾點、漲跌幾 %（% 不要寫成點），以及漲的公司多還是跌的多。第二段說你的股票幾檔漲、幾檔跌，漲最多和跌最多的是哪一檔，照資料寫的說，不要自己排名次；再說「有變化」的事，沒有的話，就說你的股票沒有要處理的事。
 該怎麼做只能照資料寫的說，不要自己加建議，不要猜漲跌的原因，也不要說資料沒有什麼。"""
 
 
 class LLMError(RuntimeError):
     """訊息可以直接給使用者看。"""
+
+
+class NotOpen(LLMError):
+    pass
 
 
 def settings() -> tuple[str, str]:
@@ -60,14 +65,31 @@ def check() -> tuple[str, str]:
     try:
         with _open(f"{url}/api/tags", timeout=3) as reply:
             models = json.loads(reply.read()).get("models") or []
-    except (OSError, ValueError, HTTPException):
-        raise LLMError("Ollama 沒有打開。打開 Ollama 之後再試一次。") from None
+    except (OSError, ValueError, HTTPException) as e:
+        if isinstance(e, URLError) and not isinstance(e, HTTPError):  # 連不上；連上了卻沒有回答，是另一種問題
+            raise NotOpen("Ollama 沒有打開。打開 Ollama 之後再試一次。") from None
+        raise LLMError("Ollama 沒有回應。剛打開的話，等一分鐘再試；還是不行，就關掉 Ollama 再重新打開。") from None
     entry = next((m for m in models if m.get("name") == model), None)
     if entry is None:
         raise LLMError(f"還沒下載 AI 模型。請打開終端機執行：ollama pull {model}")
     if entry.get("remote_host") or entry.get("remote_model") or "cloud" in model.partition(":")[2]:
         raise LLMError(f"{model} 會把問題傳到網路上，股伴不使用。請在 .env 的 LOCAL_LLM_MODEL 換成本機模型。")
     return model, url
+
+
+def start() -> None:
+    """順便打開 Ollama。已經開著、沒有安裝，或改用別的位址時不動。"""
+    app = Path(os.environ.get("LOCALAPPDATA", ""), "Programs/Ollama/ollama app.exe")
+    if os.name != "nt" or not app.is_file():
+        return
+    try:
+        check()
+    except NotOpen:
+        if settings()[1] == DEFAULTS["LOCAL_LLM_URL"]:
+            quiet = subprocess.DEVNULL  # 不能沿用股伴的管線，否則股伴關不掉
+            subprocess.Popen([str(app), "hidden"], stdin=quiet, stdout=quiet, stderr=quiet)  # hidden：只在右下角執行，不跳出視窗
+    except LLMError:
+        pass
 
 
 def stream(prompt: str) -> Iterator[str]:
@@ -267,8 +289,14 @@ def stock_line(r: dict[str, Any]) -> str:
 def digest_facts(today: dict[str, Any]) -> str:
     # 沒有變化的股票只給漲跌：多給估計，模型就會自己湊出買賣建議
     lines = [f"日期：{today['day']} 收盤", *market_lines(today)]
-    lines += [f"我的股票 {r['name']}：當天{rise(r['pct'])}" for r in today["mine"][:12] if r["pct"] is not None]
-    lines += [f"有變化：{e}" for e in today["events"]] or ["我的股票沒有要處理的事"]
+    if moves := sorted((r for r in today["mine"] if r["pct"] is not None), key=lambda r: r["pct"]):
+        up, down = [r for r in moves if r["pct"] > 0], [r for r in moves if r["pct"] < 0]
+        lines.append(f"你的股票共 {len(moves)} 檔：{len(up)} 檔漲、{len(down)} 檔跌、{len(moves) - len(up) - len(down)} 檔沒變")
+        for word, side, top in (("漲", up, up[-1:]), ("跌", down, down[:1])):  # 名次由程式排，模型自己排會寫出兩個「漲最多」
+            if top:
+                names = "、".join(r["name"] for r in side if rise(r["pct"]) == rise(top[0]["pct"]))
+                lines.append(f"你的股票裡{f'唯一{word}的' if len(side) == 1 else f'{word}最多的'}是{names}，當天{rise(top[0]['pct'])}")
+    lines += [f"有變化：{e}" for e in today["events"]] or ["你的股票沒有要處理的事"]
     return "\n".join(lines)
 
 

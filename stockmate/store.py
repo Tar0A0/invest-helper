@@ -144,6 +144,22 @@ class Store:
         finally:
             conn.close()
 
+    def backup(self, path: Path) -> None:
+        """另存一份完整的複本。確認複本沒壞才換上，壞掉的檔案不會蓋掉好的備份。"""
+        path.parent.mkdir(exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.unlink(missing_ok=True)
+        copy = sqlite3.connect(temp)
+        try:
+            with self.db() as c:
+                c.backup(copy)
+            copy.execute("PRAGMA journal_mode=DELETE")  # 只留一個檔案，搬動時不會漏掉
+            if (state := copy.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
+                raise sqlite3.DatabaseError(f"資料庫有損壞，沒有備份：{state}")
+        finally:
+            copy.close()
+        temp.replace(path)
+
     def rows(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
         with self.db() as c:
             return [dict(r) for r in c.execute(sql, tuple(args))]

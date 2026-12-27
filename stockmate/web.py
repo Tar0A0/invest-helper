@@ -184,6 +184,7 @@ def main(port: int = 8000, data: Path = ROOT / "data", supervised: bool = False)
     service = Service(Store(data / "assistant.db", old=data / "market.db"), supervised)
     server.RequestHandlerClass = make_handler(service)
     threading.Thread(target=service.run_forever, daemon=True).start()
+    threading.Thread(target=llm.start, daemon=True).start()
     print(f"股伴已啟動：http://127.0.0.1:{port}（關掉這個視窗就會停止）", flush=True)
     try:
         server.serve_forever()

@@ -38,6 +38,7 @@ PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parent
 UPDATED = 3  # 結束代碼：程式改版，請 __main__ 重開
 TOP = 200
+BACKUPS = 7
 RETRY = 1800  # 資料還沒公布時，隔多久再問一次
 PUBLISHED = {"valuation": (16, 30), "chips": (18, 0), "margin": (20, 30)}  # 當天的檔案幾點起才有
 CHIP_DAYS = 25  # 法人與融資要最近 21 個交易日才算得出一個月的變化
@@ -154,7 +155,7 @@ class Service:
                   ("法人與融資", self._market_files), ("晚上的分析", self._night), ("新模型的分析", self._remodel), ("示範帳戶", self._decide), ("變化通知", self._notify_changes))
 
     def _other(self) -> None:
-        self._run(("舊版的資料", self._retry_import), ("公司名單", self._update_companies), ("注意股票名單", self._update_warnings), ("除權息日期", self._update_exdates), ("月營收", self._update_revenue),
+        self._run(("紀錄備份", self._backup), ("舊版的資料", self._retry_import), ("公司名單", self._update_companies), ("注意股票名單", self._update_warnings), ("除權息日期", self._update_exdates), ("月營收", self._update_revenue),
                   ("漲跌家數", self._update_breadth), ("公司獲利", self._update_fundamentals), ("AI 重點", self._write_digest), ("每週檢驗", self._weekly_study), ("新版程式", self._apply_new_code))
 
     def _run(self, *steps: tuple[str, Any], wait: float = 300) -> None:
@@ -731,6 +732,17 @@ class Service:
                 raise
             self.store.save_rows(kind, [(symbol, *r) for r in rows])
         self._mark(f"fundamentals {symbol}")
+
+    def _backup(self) -> None:
+        """每天第一次執行時備份一次，保留最近 7 份。"""
+        folder = self.data / "backups"
+        path = folder / f"assistant-{now().date()}.db"
+        if path.exists():
+            return
+        self.store.backup(path)
+        for old in sorted(folder.glob("assistant-????-??-??.db"))[:-BACKUPS]:
+            old.unlink()
+        log.info("紀錄已備份到 %s", path)
 
     def _write_digest(self) -> bool | None:
         day = self.settled()

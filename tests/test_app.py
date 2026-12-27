@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ from datetime import date, datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 from stockmate import coach, engine, llm, sources
 from stockmate.__main__ import autostart
@@ -914,6 +916,40 @@ class CoachTest(AppCase):
         self.tick("2026-12-28T15:00")
         self.assertIsNone(self.service.today()["digest"])  # 新的一天收盤後，不能拿前一天的收盤重點充數
 
+    def test_digest_ranking_is_done_by_the_program(self):
+        def facts(*moves):
+            return llm.digest_facts({"day": "2026-12-24", "index": None, "breadth": None, "events": [], "mine": [{"name": n, "pct": p} for n, p in moves]})
+        text = facts(("甲", 2.7), ("乙", 3.5), ("丙", -0.5), ("丁", 0.0), ("戊", None))
+        self.assertIn("共 4 檔：2 檔漲、1 檔跌、1 檔沒變", text)
+        self.assertIn("漲最多的是乙，", text)
+        self.assertIn("唯一跌的是丙，", text)
+        self.assertNotIn("甲", text)
+        self.assertIn("漲最多的是乙、甲，", facts(("甲", 9.98), ("乙", 9.96), ("丙", 1)).replace("甲、乙", "乙、甲"))  # 都漲停，畫面上的數字一樣
+        self.assertNotIn("最多", facts(("甲", 0.0)))
+        self.assertIn("沒有要處理的事", facts())
+
+    def test_daily_backup_keeps_seven_good_copies(self):
+        s, folder = self.service, Path(self.service.data, "backups")
+        for n in range(1, 10):
+            self.now = moment(f"2026-12-{n:02}T10:00")
+            s.save_setting("mark", n)
+            s._backup()
+        s.save_setting("mark", 99)
+        s._backup()  # 同一天只備份一次
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [f"assistant-2026-12-{n:02}.db" for n in range(3, 10)])
+        restored = Path(s.data, "restored.db")
+        restored.write_bytes((folder / "assistant-2026-12-09.db").read_bytes())
+        self.assertEqual(Store(restored).rows("SELECT value FROM settings WHERE key = 'mark'"), [{"value": "9"}])
+        self.now = moment("2026-12-10T10:00")
+        real = sqlite3.connect
+
+        class Broken(sqlite3.Connection):
+            def execute(self, sql, *args):
+                return super().execute("SELECT '第 5 頁壞了'" if "quick_check" in sql else sql, *args)
+        with patch("stockmate.store.sqlite3.connect", lambda *a, **k: real(*a, **k, factory=Broken)), self.assertRaises(sqlite3.DatabaseError):
+            s._backup()
+        self.assertEqual(len(list(folder.glob("assistant-*.db"))), 7)  # 壞掉的不算一份，也沒有擠掉好的
+
     def test_digest_and_demo_do_not_wait_forever(self):
         self.market.night = False
         self.tick("2026-12-24T22:00")
@@ -1011,6 +1047,31 @@ class LLMTest(AppCase):
         for entry, model in (({"name": "a:latest", "remote_host": "https://ollama.com"}, "a"), ({"name": "b:cloud"}, "b:cloud"), ({"name": "x"}, "c")):
             with patch.dict(os.environ, {"LOCAL_LLM_MODEL": model, "LOCAL_LLM_URL": "http://127.0.0.1:1"}), patch.object(llm, "_open", return_value=Reply({"models": [entry]})), self.assertRaises(llm.LLMError):
                 llm.check()
+
+    def test_tells_closed_from_stuck_and_only_opens_when_closed(self):
+        with tempfile.TemporaryDirectory() as folder, socket.create_server(("127.0.0.1", 0)) as stuck:  # 接了電話卻不說話
+            app = Path(folder, "Programs/Ollama/ollama app.exe")
+            busy = f"http://127.0.0.1:{stuck.getsockname()[1]}"
+            with patch.dict(os.environ, {"LOCALAPPDATA": folder, "LOCAL_LLM_URL": busy}), self.assertRaisesRegex(llm.LLMError, "沒有回應"):
+                llm.check()
+            refused = URLError(ConnectionRefusedError())
+            with patch.dict(os.environ, {"LOCALAPPDATA": folder, "LOCAL_LLM_URL": llm.DEFAULTS["LOCAL_LLM_URL"]}), patch.object(llm.subprocess, "Popen") as run:
+                with patch.object(llm, "_open", side_effect=refused):
+                    self.assertRaisesRegex(llm.LLMError, "沒有打開", llm.check)
+                    llm.start()
+                    run.assert_not_called()  # 沒有安裝
+                    app.parent.mkdir(parents=True)
+                    app.touch()
+                    with patch.dict(os.environ, {"LOCAL_LLM_URL": "http://127.0.0.1:1"}):
+                        llm.start()
+                    run.assert_not_called()  # 使用者改用別的位址
+                    if os.name == "nt":
+                        llm.start()
+                        run.assert_called_once()
+                run.reset_mock()
+                with patch.object(llm, "_open", side_effect=TimeoutError):
+                    llm.start()
+                run.assert_not_called()  # 已經開著，只是卡住
 
 
 class WebTest(AppCase):

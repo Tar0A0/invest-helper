@@ -14,7 +14,7 @@ python -m stockmate --open
 
 登入 Windows 時自動啟動：`python -m stockmate autostart`，取消則是 `python -m stockmate autostart off`。
 
-AI 說明和問答是選用的：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull qwen3.5:9b`。要換模型，把 `.env.example` 複製成 `.env` 修改。只接受這台電腦上的模型，你的問題不會傳到網路上。沒有 Ollama 時，其他功能照常使用。
+AI 說明和問答是選用的：安裝 [Ollama](https://ollama.com) 後執行 `ollama pull qwen3.5:9b`。要換模型，把 `.env.example` 複製成 `.env` 修改。只接受這台電腦上的模型，你的問題不會傳到網路上。啟動股伴時會順便打開 Ollama。沒有 Ollama 時，其他功能照常使用。
 
 ## 五個畫面
 
@@ -50,6 +50,14 @@ AI 說明和問答是選用的：安裝 [Ollama](https://ollama.com) 後執行 `
 
 - `assistant.db`：計畫、練習帳戶、自選股、買進紀錄與股價。第一次啟動時會從舊版的 `market.db` 帶入自選股、買進價和預測紀錄，舊檔只讀不改。
 - `research.db`：10 年研究資料，只有重做檢驗時需要。沒有它也能使用，但每週檢驗會跳過。
+
+- `backups/`：每天自動備份一份 `assistant.db`，保留最近 7 份。
+
+`assistant.db` 壞掉時，這樣救回來：
+
+1. 關掉股伴的視窗。
+2. 把 `data/` 裡的 `assistant.db`、`assistant.db-wal`、`assistant.db-shm` 移到別的地方。後兩個不一定有。
+3. 從 `data/backups/` 複製最新的一份到 `data/`，改名為 `assistant.db`，再啟動股伴。
 
 ## 開發
 
