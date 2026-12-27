@@ -37,6 +37,7 @@ export async function open() {
     if (l.day) return h("p", { class: "day" }, `第 ${l.day} 天`);
     if (l.mine) return h("p", { class: "msg mine" }, h("span", { class: "sr" }, "你："), l.mine);
     return h("div", { class: `line ${l.who ? "" : "told"} ${fresh ? "fresh" : ""}` }, l.who && h("b", { class: "from" }, who[l.who]), h("p", { class: "msg" }, words(l.text)),
+      stock && l.text.includes("{stock}") && h("p", { class: "quiet" }, `演練說明：${stock.name}是從${stock.market}的注意股票名單挑來練習的，公司本身和詐騙無關。`),
       traps && l.trap && h("p", { class: "trap" }, icon("care"), h("span", {}, l.trap)));
   };
 
@@ -49,7 +50,7 @@ export async function open() {
       button.disabled = true;
       fill(card, h("b", {}, stock.name, " ", code(stock.symbol)), h("p", {}, `${when(stock.day)}以前的 6 個交易日，已經漲了 ${num(stock.up_pct, 0)}%。${stock.market}當天把它列為注意股票，表示最近的買賣不太正常。`),
         h("p", {}, "已經漲很多才叫你買，很可能是有人想把手上的賣給你。"),
-        h("p", { class: "quiet" }, "這是真的公告，不是劇本。這家公司和詐騙沒有關係，只是剛好在名單上。"), h("a", { href: `#look/${stock.symbol}` }, "分 5 步看這一檔"));
+        h("p", { class: "quiet" }, "這是真的公告，不是劇本。"), h("a", { href: `#look/${stock.symbol}` }, "分 5 步看這一檔"));
       card.scrollIntoView({ block: "nearest" });
     } }, icon("look"), h("span", {}, "用股伴查這一檔"));
     return [button, card];
@@ -96,7 +97,7 @@ export async function open() {
   return { node: h("div", { class: "page scam narrow" }, h("header", {}, h("div", { class: "heading" }, h("span", { class: "tag fake" }, "演練，用的是假錢"), h("a", { href: "#learn" }, "全部課程")), title, intro), purse, chat, below) };
 }
 
-const WARN = "提醒你小心假投資：1. 說保證賺、有內部消息的，是詐騙。2. 叫你下載他們的 App、匯到個人戶頭的，是詐騙。3. 要先付保證金或稅金才能領錢的，是詐騙。4. 先讓你領到一點錢，是為了騙更多。覺得怪怪的，或已經匯錢了，馬上打 165。";
+const WARN = "提醒你小心假投資：1. 說保證賺、有內部消息的，是詐騙。2. 群組裡的人給你 App，還叫你匯錢到個人戶頭的，是詐騙。3. 要先付保證金或稅金才能領錢的，是詐騙。4. 先讓你領到一點錢，是為了騙更多。覺得怪怪的，或已經匯錢了，馬上打 165。";
 
 // 學習頁上的入口
 export const invite = (stat) => h("section", { class: "panel invite" }, h("div", {}, h("h2", {}, icon("shield"), "演練：走進一個假投資群組"), h("p", {}, stat.text, "用 10 萬元假錢走一遍，看你會在哪一步離開。")),
