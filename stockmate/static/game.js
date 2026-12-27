@@ -1,5 +1,5 @@
 // 時光機：用真實的歷史股價，幾分鐘玩兩年。抽哪一檔、哪一段由伺服器決定（game.py），買賣在這裡算，和練習帳戶完全分開。
-import { api, code, fill, h, memo, messageLine, move, run, svg, why, yuan } from "./ui.js";
+import { api, code, fill, h, memo, messageLine, move, phrases, run, svg, why, yuan } from "./ui.js";
 import { art, icon } from "./icons.js";
 import { lines } from "./charts.js";
 
@@ -56,7 +56,7 @@ const plate = (top, dates, label) => h("div", { class: "plate" }, top, h("div", 
 // ------------------------------------------------------------ 股價圖：斜線的部分是還沒發生的
 
 function picture(round, s) {
-  const phone = matchMedia("(max-width: 760px)").matches, [width, height] = phone ? [334, 236] : [768, 310], { prices, before, step, weeks } = round, end = prices.length - 1;
+  const phone = matchMedia("(max-width: 760px)").matches, [width, height] = phone ? [334, Math.max(160, Math.min(236, innerHeight - 480))] : [768, 310], { prices, before, step, weeks } = round, end = prices.length - 1;
   const seen = prices.slice(0, s.at + 1), low = Math.min(...seen, 100), high = Math.max(...seen, 100), pad = Math.max(3, (high - low) * 0.1);
   const left = 36, right = width - (s.over ? 14 : 62), floor = height - 34;
   const x = (i) => left + (i / end) * (right - left), y = (v) => floor - 6 - ((v - low + pad) / (high - low + 2 * pad)) * (floor - 12), base = y(100);
@@ -65,7 +65,7 @@ function picture(round, s) {
   const area = `${path(before, s.at)}L${nowX} ${base}L${x(before)} ${base}Z`;
   const words = (cls, tx, ty, text, anchor = "middle") => svg("text", { class: cls, x: tx, y: ty, "text-anchor": anchor }, text);
   const clip = (id, from, to) => svg("clipPath", { id }, svg("rect", { x: 0, y: from, width, height: Math.max(0, to - from) }));
-  return svg("svg", { class: "ride", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `股價走勢。開始玩的時候是 100，現在是 ${Math.round(s.price)}。` },
+  return svg("svg", { class: "ride", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `股價走勢。開始玩的時候是 100，${s.over ? "最後" : "現在"}是 ${Math.round(s.price)}。` },
     svg("defs", {}, clip("ride-above", 0, base), clip("ride-below", base, height),
       svg("pattern", { id: "ride-unknown", width: 9, height: 9, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" }, svg("line", { x1: 0, x2: 0, y1: 0, y2: 9 }))),
     s.over ? null : svg("rect", { class: "unknown", x: nowX, y: 0, width: width - nowX, height: floor, fill: "url(#ride-unknown)" }),
@@ -97,7 +97,7 @@ export async function open(kind) {
   const title = h("h1", { tabindex: "-1", "data-short": "時光機" }), stage = h("div", { class: "ridepage" });
   const message = messageLine(), now = h("div", { class: "ridenow", role: "status" }), graph = h("div", {}), card = h("div", { class: "platebox" }), sums = h("dl", { class: "ridesums" });
   const LABEL = { buy: "買 1 萬元", all: "全部買進", hold: "放著", sell: "賣光" };
-  const buttons = Object.fromEntries(Object.entries(LABEL).map(([pick, text]) => [pick, h("button", { type: "button", class: "quiet", onclick: () => choose(pick) }, h("b", {}, text), h("small", {}))]));
+  const buttons = Object.fromEntries(Object.entries(LABEL).map(([pick, text]) => [pick, h("button", { type: "button", class: "quiet", onclick: () => choose(pick) }, h("b", {}, text), " ", h("small", {}))]));
   const table = [h("section", { class: "panel sheet" }, h("div", { class: "console" }, card, now, sums), graph, h("p", { class: "quiet key-line" }, KEY(), h("span", {}, h("i", { class: "swatch" }), "還沒發生")), h("div", { class: "picksrow" }, Object.values(buttons))),
     why("怎麼拿 3 顆星？", h("ul", { class: "rules" }, RULES[kind].map((x) => h("li", {}, icon("star"), x))))];
 
@@ -121,8 +121,8 @@ export async function open(kind) {
     title.className = "";
     fill(card, plate(title, ["20??年??月"], "年份和月份還沒揭曉"));
     const prev = s.t ? s.at - round.step : 0, big = s.fall > BIG_FALL;
-    fill(now, h("p", {}, s.t ? "這 4 週 " : "開始前的半年 ", move((s.price / round.prices[prev] - 1) * 100)),
-      h("p", { class: big ? "alarm" : "quiet" }, big && icon("care"), big ? `從最高點跌了 ${Math.round(s.fall)}%，你要怎麼做？` : "接下來 4 週，你要怎麼做？"));
+    fill(now, h("p", {}, s.t ? "這 4 週 " : "之前半年 ", move((s.price / round.prices[prev] - 1) * 100)),
+      h("p", { class: big ? "alarm" : "quiet" }, big && icon("care"), phrases(big ? `從最高點跌了 ${Math.round(s.fall)}%，你要怎麼做？` : "接下來 4 週，你要怎麼做？")));
     fill(graph, picture(round, s));
     fill(sums, h("div", {}, h("dt", {}, "總共"), h("dd", {}, yuan(s.mine), " ", move((s.mine / START - 1) * 100))), h("div", {}, h("dt", {}, "現金"), h("dd", {}, yuan(s.me.cash))), h("div", {}, h("dt", {}, "股票"), h("dd", {}, yuan(s.mine - s.me.cash))));
     const note = { buy: "分批買", all: yuan(s.me.cash), hold: "等 4 週", sell: yuan(s.mine - s.me.cash) };
@@ -133,14 +133,14 @@ export async function open(kind) {
     if (table[0].parentNode !== stage) stage.replaceChildren(...table);
   }
 
-  const again = (label, next, cls = "") => { const button = h("button", { type: "button", class: cls, onclick: () => run(button, message, async () => { ({ round, picks } = await deal(next)); show(true); }, "正在抽…") }, label); return button; };
+  const again = (label, next, cls = "") => { const button = h("button", { type: "button", class: cls, onclick: () => run(button, message, async () => { ({ round, picks } = await deal(next)); show(true); scrollTo(0, 0); title.focus({ preventScroll: true }); }, "正在抽…") }, label); return button; };
 
   function finish(s, moved) {
     const { stats, weeks, before } = round, from = weeks[before], to = weeks.at(-1), total = memo.get(scoreKey(kind)) || { n: 1, stars: 0, wins: 0 }, gain = s.mine - START;
     title.className = "result-line";
     title.replaceChildren(h("span", {}, gain < 0 ? "你賠了" : "你賺了"), " ", h("b", { class: gain < 0 ? "down" : "up" }, yuan(Math.abs(gain))));
     const second = !s.held ? "整局都沒有買" : kind === "etf" ? (!s.stars[1] ? "大跌時賣光了" : s.fell ? "大跌時沒有賣光" : "手上有股票時沒有遇到大跌")
-      : s.stars[1] ? "賠的沒有超過 1 萬元" : "賠超過 1 萬元";
+      : gain >= 0 ? "最後沒有賠錢" : s.stars[1] ? "賠的沒有超過 1 萬元" : "賠超過 1 萬元";
     const star = (on, text) => h("li", { class: on ? "on" : "" }, icon("star"), h("span", {}, text, h("span", { class: "sr" }, on ? "，得到 1 顆星" : "，沒有得到星星")));
     const figure = (value, text) => h("li", {}, h("b", {}, value), h("span", {}, text));
     stage.replaceChildren(
@@ -170,7 +170,7 @@ export async function open(kind) {
 
 // 練習頁最上面的入口
 export function invite() {
-  const card = (kind, picture, text) => { const s = memo.get(scoreKey(kind)); return h("li", {}, art(picture), h("h3", {}, KINDS[kind]), h("p", {}, text), h("p", { class: "quiet" }, s ? `${s.n} 局，${s.stars} 顆星，${s.wins} 次贏過固定買` : "還沒玩過"),
+  const card = (kind, picture, text) => { const s = memo.get(scoreKey(kind)); return h("li", {}, art(picture), h("h3", {}, KINDS[kind]), h("p", {}, text), h("p", { class: "quiet" }, s ? phrases(`${s.n} 局，${s.stars} 顆星，${s.wins} 次贏過固定買`) : "還沒玩過"),
     h("a", { class: "button", href: `#practice/game/${kind}` }, memo.get(roundKey(kind))?.picks?.length ? "接著玩" : `玩${NAMES[kind]}`)); };
   return h("section", { class: "gamecard" }, h("div", { class: "pitch" }, plate(h("p", { class: "platetop" }, "時光機"), ["20??年??月"], "年份先不告訴你"), h("h2", {}, "回到過去，玩兩年股市"), h("p", {}, "股價是真的，但先不告訴你是哪幾年。每 4 週決定一次：買、放著，還是賣光。")),
     h("ul", {}, card("etf", "basket", "一次買台灣最大的 50 家公司。遇到大跌，你撐得住嗎？"), card("mystery", "mystery", "只押一家公司，名字玩完才揭曉。贏得過 0050 嗎？")));
