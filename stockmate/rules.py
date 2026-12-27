@@ -19,8 +19,8 @@ MAX_POSITION_PCT = 10
 COST_PCT = 0.6  # 買進手續費、賣出手續費與證交稅
 CONDITIONS = {"trend": "長期在上漲", "revenue": "公司生意在成長", "inst": "大機構在買",
               "margin": "借錢買的人沒有變多", "value": "價格不算太貴", "yield": "每年發的現金不少"}
-USED = tuple(CONDITIONS)
-PASSED, DECIDED = False, None  # 規則有沒有通過 2022 年以後的檢驗、哪一天決定的。只決定一次，每週重做只更新數字；還沒決定時當作沒通過
+USED = ("trend",)
+PASSED, DECIDED = False, "2026-12-27"  # 規則有沒有通過 2022 年以後的檢驗、哪一天決定的。只決定一次，每週重做只更新數字；理由寫在 study.py 開頭
 
 
 def sma(values: list[float], n: int) -> list[float | None]:

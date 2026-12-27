@@ -206,7 +206,7 @@ function decideStep(s, step, symbol, go) {
   const checks = s.checks || [], met = checks.filter((c) => c.ok).length;
   return h("div", {},
     h("ul", { class: "sum4", "aria-label": "前四步的結論" }, s.steps.slice(0, -1).map((x, i) => h("li", {}, h("button", { type: "button", class: "quiet", onclick: () => go(i) }, h("span", {}, SHORT[x.key] || x.title), gradeTag(grade(x, s)))))),
-    s.learning_only && h("div", { class: "infobox" }, icon("practice"), h("div", {}, h("b", {}, "先用假錢練習"), h("p", {}, "這套挑股票的方法，過去沒有贏過只買 0050。"))),
+    s.learning_only && h("div", { class: "infobox" }, icon("practice"), h("div", {}, h("b", {}, "先用假錢練習"), h("p", {}, "這套挑股票的方法，過去 10 年沒有贏過只買 0050。"))),
     s.stop || s.suggest || s.max_position_pct ? h("dl", { class: "facts" },
       s.suggest && h("div", {}, h("dt", {}, "買多少"), h("dd", {}, h("b", {}, `${num(s.suggest.shares, 0)} 股`), h("small", {}, `大約 ${yuan(s.suggest.cost)}。${s.suggest.text}`))),
       s.max_position_pct && h("div", {}, h("dt", {}, "最多放多少錢"), h("dd", {}, h("b", {}, `總金額的 ${share(s.max_position_pct)}`), h("small", {}, "跌到停損價賣掉，只賠總金額 1% 左右"))),
