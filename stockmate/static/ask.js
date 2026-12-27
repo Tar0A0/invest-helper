@@ -4,7 +4,7 @@ import { icon } from "./icons.js";
 import { unknownLine } from "./today.js";
 
 const panel = document.getElementById("ask"), opener = document.getElementById("ask-open");
-const IDEAS = { stock: ["用一句話說這家公司靠什麼賺錢", "現在買，最大的風險是什麼？", "新手看這檔要先注意什麼？"], other: ["ETF 和股票差在哪裡？", "什麼是停損？", "股票跌了，我該怎麼辦？"] };
+const IDEAS = { stock: ["用一句話說這是什麼、靠什麼賺錢", "現在買，最大的風險是什麼？", "新手看這檔要先注意什麼？"], other: ["ETF 和股票差在哪裡？", "什麼是停損？", "股票跌了，我該怎麼辦？"] };
 let stopper = null, stock = null, back = null;
 
 export const asking = () => stopper != null;
