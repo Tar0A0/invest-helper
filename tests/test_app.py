@@ -1067,7 +1067,7 @@ class LLMTest(AppCase):
                     run.assert_not_called()  # 使用者改用別的位址
                     if os.name == "nt":
                         llm.start()
-                        run.assert_called_once()
+                        self.assertEqual(run.call_args.kwargs["cwd"], app.parent)
                 run.reset_mock()
                 with patch.object(llm, "_open", side_effect=TimeoutError):
                     llm.start()

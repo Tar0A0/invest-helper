@@ -87,7 +87,7 @@ def start() -> None:
     except NotOpen:
         if settings()[1] == DEFAULTS["LOCAL_LLM_URL"]:
             quiet = subprocess.DEVNULL  # 不能沿用股伴的管線，否則股伴關不掉
-            subprocess.Popen([str(app), "hidden"], stdin=quiet, stdout=quiet, stderr=quiet)  # hidden：只在右下角執行，不跳出視窗
+            subprocess.Popen([str(app), "hidden"], cwd=app.parent, stdin=quiet, stdout=quiet, stderr=quiet)  # hidden：只在右下角執行，不跳出視窗；cwd：不鎖住股伴的資料夾
     except LLMError:
         pass
 
