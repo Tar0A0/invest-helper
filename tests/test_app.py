@@ -948,6 +948,11 @@ class CoachTest(AppCase):
 
 
 class LLMTest(AppCase):
+    def test_wrong_units_are_corrected_from_the_source(self):
+        source = "加權指數收在 38,040 點，當天漲 2.06%。漲的比跌的多，1.8 倍。台積電：當天漲 2%"
+        self.assertEqual(llm.fix_units("收在 38,040 點，漲 2.06 點，有 1,8 倍，台積電漲 2 點。離 40 點", source),
+                         "收在 38,040 點，漲 2.06%，有 1.8 倍，台積電漲 2%。離 40 點")
+
     def test_unknown_numbers(self):
         self.assertEqual(llm.unknown_numbers("停損 92.5，上漲 58%，分 3 步，目標 1,250", "停損價 92.54，機會 58%"), ["1250"])
         self.assertEqual(llm.unknown_numbers("拿 11 萬買 ETF，可能跌到 3,426 元，不是 15 萬", "存款 110,000 元，範圍 3,426.8 元"), ["15"])

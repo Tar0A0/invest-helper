@@ -739,7 +739,7 @@ class Service:
         source = llm.digest_facts(self.today(seen=False))
         self.work["other"] = "電腦裡的 AI 正在寫收盤重點"
         try:
-            text = "".join(llm.stream(f"資料：\n{source}\n\n{llm.DIGEST}")).strip()
+            text = llm.fix_units("".join(llm.stream(f"資料：\n{source}\n\n{llm.DIGEST}")).strip(), source)
         except llm.LLMError as e:  # AI 是選用功能，沒開只在重點那一塊說明，不算更新失敗
             self.digest_error = str(e)
             return False

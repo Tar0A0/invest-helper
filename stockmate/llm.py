@@ -35,7 +35,7 @@ SYSTEM = """你是股伴，用台灣的繁體中文和從來沒買過股票的�
 EXPLAIN = "請用新手聽得懂的話，說明這一檔現在能不能買、最主要的原因，和要小心什麼。"
 DIGEST = """請寫這天收盤的重點給新手看，100 到 150 字，兩小段。
 第一段說加權指數收在幾點、漲跌幾 %（% 不要寫成點），以及漲的公司多還是跌的多。第二段說「我的股票」裡有寫「有變化」的事；沒有的話，就說你的股票沒有要處理的事。
-最後一句照抄「今天要做的事」。該怎麼做只能照資料寫的說，不要自己加建議，不要猜漲跌的原因，也不要說資料沒有什麼。"""
+該怎麼做只能照資料寫的說，不要自己加建議，不要猜漲跌的原因，也不要說資料沒有什麼。"""
 
 
 class LLMError(RuntimeError):
@@ -269,7 +269,13 @@ def digest_facts(today: dict[str, Any]) -> str:
     lines = [f"日期：{today['day']} 收盤", *market_lines(today)]
     lines += [f"我的股票 {r['name']}：當天{rise(r['pct'])}" for r in today["mine"][:12] if r["pct"] is not None]
     lines += [f"有變化：{e}" for e in today["events"]] or ["我的股票沒有要處理的事"]
-    return "\n".join([*lines, f"今天要做的事：{today['task']['title']}"])
+    return "\n".join(lines)
+
+
+def fix_units(text: str, source: str) -> str:
+    """模型偶爾把「2.06%」寫成「2.06 點」、「1.8」寫成「1,8」，光靠提示改不掉，照資料更正。"""
+    text = re.sub(r"(?<![\d,.])(\d{1,2}),(\d{1,2})(?![\d,])", r"\1.\2", text)
+    return re.sub(r"(?<![\d,.])(\d+(?:\.\d+)?)\s*(?:個?百分點|點)", lambda m: f"{m[1]}%" if re.search(rf"(?<![\d,.]){re.escape(m[1])}%", source) else m[0], text)
 
 
 def _numbers(text: str) -> list[str]:
