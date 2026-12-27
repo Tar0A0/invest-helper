@@ -20,6 +20,7 @@ COST_PCT = 0.6  # 買進手續費、賣出手續費與證交稅
 CONDITIONS = {"trend": "長期在上漲", "revenue": "公司生意在成長", "inst": "大機構在買",
               "margin": "借錢買的人沒有變多", "value": "價格不算太貴", "yield": "每年發的現金不少"}
 USED = tuple(CONDITIONS)
+PASSED, DECIDED = False, None  # 規則有沒有通過 2022 年以後的檢驗、哪一天決定的。只決定一次，每週重做只更新數字；還沒決定時當作沒通過
 
 
 def sma(values: list[float], n: int) -> list[float | None]:
@@ -188,7 +189,11 @@ class Series:
         c, row = self.close[i], self.valuation[i] or (None, None, None)
         half, month = (c * m[i] / self.total[i] for m in (self.half, self.month))
         yoy, net = self.yoy(i), self._flow[i + 1][0] + self._flow[i + 1][1] - sum(self._flow[max(0, i - 19)][:2])
-        margin = (self._margin[i] / self._margin[i - 20] - 1) * 100 if self._margin[i] and self._margin[i - 20] else 0.0
+        owed, before = self._margin[i], self._margin[i - 20]
+        if owed and before:
+            margin = f"向證券公司借錢買、還沒還的張數，比 20 個交易日前{more((owed / before - 1) * 100)}"
+        else:
+            margin = f"本來沒有人借錢買，現在有 {money(owed // 1000)} 張" if owed else "現在沒有人借錢買"
         title, detail, need, why = {
             "trend": (CONDITIONS["trend"], f"股價 {money(c)} 元，半年平均價 {money(half)} 元，股價比它{more((c / half - 1) * 100, '高', '低')}，平均價{'上升' if self.half[i] > self.half[i - 20] else '下降'}中",
                       "股價高於半年平均價，而且平均價在上升", "半年平均價是最近 120 個交易日收盤價的平均（已把配息加回去），常叫「半年線」。股價在它上面、它也在上升，代表這半年買的人大多賺錢。"),
@@ -196,7 +201,7 @@ class Series:
                         "營收就是公司賣東西收到的錢，每個月 10 日前公布上個月的數字。生意越做越大，股價比較撐得住。"),
             "inst": (CONDITIONS["inst"], f"外資和投信最近 20 個交易日合計{'買進' if net >= 0 else '賣出'}比{'賣出' if net >= 0 else '買進'}多 {money(abs(net) // 1000)} 張", "外資和投信買的比賣的多",
                      "外資是國外的投資機構，投信是國內的基金公司，買賣金額很大。1 張是 1,000 股。"),
-            "margin": (CONDITIONS["margin"], f"向證券公司借錢買、還沒還的張數，比 20 個交易日前{more(margin)}", "借錢買的張數減少或持平",
+            "margin": (CONDITIONS["margin"], margin, "借錢買的張數減少或持平",
                        "向證券公司借錢買股票叫「融資」。這種人一賠錢就可能被迫賣出，人太多時，股價一跌會跌得更急。"),
             "value": (CONDITIONS["value"], f"股價是公司每股一年獲利的 {row[0]:.1f} 倍" if row[0] else "公司最近一年沒有賺錢，算不出來", "股價是每股一年獲利的 20 倍以下",
                       "這個倍數叫「本益比」：20 倍代表照現在的獲利，要 20 年才賺回股價。倍數越高，買得越貴。"),

@@ -13,6 +13,7 @@ from stockmate.market import INDEX, is_etf
 from stockmate.rules import Series
 
 HORIZONS = (5, 20, 60)
+MISS = 0.2  # 目標：8 成落在範圍裡
 MIN_DAYS = 60  # 上市太短，連平常的震盪幅度都估不準
 FEATURES = [  # 看結果以前就寫定
     ("ret5", "走勢"), ("ret20", "走勢"), ("ret60", "走勢"), ("ret250", "走勢"), ("gap120", "走勢"),
@@ -47,6 +48,12 @@ def standardise(x: list[float | None], mean: list[float], sd: list[float]) -> li
     return [0.0 if v is None else max(-3.0, min(3.0, (v - m) / d)) for v, m, d in zip(x, mean, sd)]
 
 
+def quantile(ordered: list[float], p: float) -> float:
+    k = (len(ordered) - 1) * p
+    i = int(k)
+    return ordered[i] + (ordered[min(i + 1, len(ordered) - 1)] - ordered[i]) * (k - i)
+
+
 def share_above(ordered: list[float], v: float) -> float:
     """分位數表裡大於 v 的比例。"""
     k = bisect_left(ordered, v)
@@ -57,12 +64,16 @@ def share_above(ordered: list[float], v: float) -> float:
 
 
 def outlook(x: list[float | None], sigma: float, m: dict) -> dict:
-    """單一天數的估計。est 取中間值（一半機會更高、一半更低），所以正負號一定和上漲機會一致。"""
+    """單一天數的估計。est 取中間值（一半機會更高、一半更低），所以正負號一定和上漲機會一致。
+
+    範圍留在外面的比例（outside）會照以前的命中率放寬或收窄，由 study.follow 算出。
+    """
     parts = [c * v for c, v in zip(m["coef"], standardise(x, m["mean"], m["sd"]))]
     resid, center = m["resid"], m["intercept"] / sigma + sum(parts)
-    est, low, high = ((math.exp((center + resid[q]) * sigma) - 1) * 100 for q in (50, 10, 90))
+    outside = m.get("outside", MISS)
+    est, low, high = ((math.exp((center + quantile(resid, q)) * sigma) - 1) * 100 for q in (0.5, outside / 2, 1 - outside / 2))
     return {"est_pct": est, "up_pct": share_above(resid, -center) * 100, "low_pct": low, "high_pct": high,
-            "parts": parts, "base": m["intercept"] / sigma + resid[50]}
+            "parts": parts, "base": m["intercept"] / sigma + quantile(resid, 0.5)}
 
 
 def realised(s: Series, day: str, days: int) -> float | None:

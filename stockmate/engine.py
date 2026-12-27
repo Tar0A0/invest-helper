@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import math
 
-from stockmate.market import price_limits, sell_tax_rate
+from stockmate.market import is_etf, price_limits, sell_tax_rate
 
 START_CASH = 100_000
 ETF = "0050.TW"
+TEN_PCT_ETFS = (ETF, "006208.TW")  # 其他 ETF 可能買國外股票或放大漲跌，一天的漲跌限制比 10% 寬或沒有
 FEE_RATE = 0.001425
 STOCKS_MAX_PCT = 20  # 個股最多占「放進股市的錢」的兩成
 ETF_MONTHS = 12  # 一開始的錢分 12 個月買進，不會剛好全買在最高點
@@ -41,15 +42,21 @@ def events(symbol: str, dividends: dict[str, float], splits: dict[str, float]) -
     return sorted(out + [(day, symbol, "split", ratio) for day, ratio in splits.items()])  # 同一天先發現金再配股
 
 
+def carry_stop(stop: float | None, kind: str, value: float) -> float | None:
+    """除息那天股價會扣掉股利、分割那天股價會照比例變小，停損價要跟著動。"""
+    if not stop:
+        return stop
+    return round(max(stop - value, 0.01) if kind == "cash" else stop / value, 2)
+
+
 def apply_event(state: dict, event: tuple) -> None:
     _, symbol, kind, value = event
     p = state["positions"].get(symbol)
     if not p:
         return
+    p["stop"] = carry_stop(p["stop"], kind, value)
     if kind == "cash":
         state["cash"] += math.floor(p["shares"] * value + 1e-6)
-        if p["stop"]:
-            p["stop"] = round(max(p["stop"] - value, 0.01), 2)  # 除息那天股價會扣掉股利，停損價跟著往下移
     else:
         # shortcut: 不到 1 股的零頭直接捨去（實際上公司會折成現金，通常幾元）
         p["shares"] = math.floor(p["shares"] * value + 1e-6)
@@ -57,8 +64,6 @@ def apply_event(state: dict, event: tuple) -> None:
             del state["positions"][symbol]
             return
         p["avg"] = p["cost"] / p["shares"]
-        if p["stop"]:
-            p["stop"] = round(p["stop"] / value, 2)
 
 
 def apply_trade(state: dict, t: dict) -> None:
@@ -72,11 +77,13 @@ def apply_trade(state: dict, t: dict) -> None:
         p = positions.setdefault(symbol, {"shares": 0, "cost": 0, "avg": 0.0, "stop": None, "since": t["day"]})
         p["shares"] += shares
         p["cost"] += cost
-        p["stop"], p["last"] = t.get("stop"), t["day"]
+        p["stop"], p["last"] = t.get("stop") or p["stop"], t["day"]
     else:
-        if shares <= 0 or not p or shares > p["shares"]:
+        # 資料來源事後小改配股比例時，重算的股數會差一點點；差太多才是真的賣超過
+        if shares <= 0 or not p or shares - p["shares"] > max(1, shares * 0.005):
             raise ValueError(f"帳本有錯：{t['day']} 賣出 {symbol} 的股數比持有的多")
-        state["cash"] += amount(t["price"], shares) - t["fee"] - t["tax"]
+        state["cash"] = max(0, state["cash"] + amount(t["price"], shares) - t["fee"] - t["tax"])
+        shares = min(shares, p["shares"])
         p["cost"] -= p["cost"] * shares / p["shares"]
         p["shares"] -= shares
         if not p["shares"]:
@@ -111,9 +118,10 @@ def fill(order: dict, bar) -> float | None:
         if bar.price is None or not bar.open:
             return None
         price = low = high = bar.open if limit is None else bar.price
-        down, up = price_limits(order["symbol"], bar.prev_close)
-        if price >= up if side == "buy" else price <= down:
-            return None  # 漲停時買不到，跌停時賣不掉
+        if bar.prev_close and (not is_etf(order["symbol"]) or order["symbol"] in TEN_PCT_ETFS):
+            down, up = price_limits(order["symbol"], bar.prev_close)
+            if price >= up if side == "buy" else price <= down:
+                return None  # 漲停時買不到，跌停時賣不掉
     else:
         _, price, high, low, _, volume = bar
         if not volume or high == low:
@@ -125,9 +133,17 @@ def fill(order: dict, bar) -> float | None:
     return max(limit, price) if high >= limit else None
 
 
-def settle(state: dict, order: dict, price: float, day: str) -> dict | None:
-    """成交後要記進帳本的一筆。隔天開盤可能比較貴，錢不夠就少買幾股；連 1 股都不行時是 None。"""
-    symbol, shares, buying = order["symbol"], order["shares"], order["side"] == "buy"
+def settle(state: dict, order: dict, price: float, day: str, events: list[tuple] = ()) -> dict | None:
+    """成交後要記進帳本的一筆。隔天開盤可能比較貴，錢不夠就少買幾股；連 1 股都不行時是 None。
+
+    events 是決定下單以後到成交當天的除權息與分割：停損價要換算；自動下的單（沒有限價）股數也要換算。
+    """
+    symbol, shares, stop, buying = order["symbol"], order["shares"], order.get("stop"), order["side"] == "buy"
+    for _, changed, kind, value in events:
+        if changed == symbol:
+            stop = carry_stop(stop, kind, value)
+            if kind == "split" and order.get("limit_price") is None:
+                shares = math.floor(shares * value + 1e-6)
     if buying:
         shares = min(shares, int(state["cash"] / price))
         while shares > 0 and amount(price, shares) + fee(price, shares) > state["cash"]:
@@ -137,7 +153,7 @@ def settle(state: dict, order: dict, price: float, day: str) -> dict | None:
     if shares <= 0:
         return None
     return {"day": day, "symbol": symbol, "side": order["side"], "shares": shares, "price": price, "fee": fee(price, shares),
-            "tax": 0 if buying else tax(symbol, price, shares), "stop": order.get("stop"), "reason": order["reason"]}
+            "tax": 0 if buying else tax(symbol, price, shares), "stop": stop, "reason": order["reason"]}
 
 
 def demo_orders(state: dict, day: str, prices: dict[str, float], plan_share: float, candidates: list[dict], rules_passed: bool,

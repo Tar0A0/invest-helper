@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from stockmate import engine, study
-from stockmate.forecast import FEATURES, HORIZONS, estimate, features, past_moves, realised, share_above, worst_drop
+from stockmate import engine, rules, study
+from stockmate.forecast import FEATURES, HORIZONS, estimate, features, outlook, past_moves, realised, share_above, worst_drop
 from stockmate.market import INDEX
 from stockmate.rules import AVOID, CONDITIONS, ENTER, MIN_BARS, Series
 from stockmate.sources import History
@@ -100,6 +100,31 @@ class RulesTest(unittest.TestCase):
         split = Series(inputs(b=b, chips=early, splits={b[290][0]: 4.0}))
         self.assertAlmostEqual(split.flow(299, 0), Series(inputs(b=b, chips=late)).flow(299, 0))
 
+    def test_old_margin_is_converted_to_split_shares(self):
+        b = bars(300)
+        early = {d: 1000 if i < 290 else 4000 for i, (d, *_) in enumerate(b)}
+        self.assertAlmostEqual(Series(inputs(b=b, margin=early, splits={b[290][0]: 4.0})).margin(299), 0.0)
+
+    def test_margin_that_starts_from_zero_is_not_called_no_change(self):
+        days = weekdays(700)
+        for now, words in ((3000, "本來沒有人借錢買，現在有 3,000 張"), (0, "現在沒有人借錢買")):
+            s = Series(inputs(margin=dict.fromkeys(days[:-5], 0) | dict.fromkeys(days[-5:], now)))
+            self.assertIn(words, s._text("margin", now == 0, 699)[1])
+
+    def test_old_data_expires(self):
+        days = weekdays(700)
+        for late, known in ((5, True), (6, False)):
+            keep = days[:-late]
+            s = Series(inputs(valuation=dict.fromkeys(keep, (15.0, 2.0, 4.0)), margin=dict.fromkeys(keep, 100)))
+            self.assertEqual((s.valuation[699] is not None, s.margin(699) is not None), (known, known))
+        chips = lambda late: Series(inputs(chips=dict.fromkeys(days[:-late], (1, 1)))).flow(699, 0)
+        self.assertIsNotNone(chips(5))
+        self.assertIsNone(chips(6))
+        rows = [(f"2026-{m:02}-11", 10.0) for m in range(5, 10)]  # 最後一筆是 9 月公布的
+        s = Series(inputs(revenue=rows))
+        at = {d: i for i, d in enumerate(s.days)}
+        self.assertEqual((s.yoy(at["2026-11-20"]), s.yoy(at["2026-11-23"])), (10.0, None))
+
     def test_missing_data_is_said_and_never_passes(self):
         empty = Series(inputs(chips={}, margin={}, valuation={}, revenue=[]))
         got = {k: empty.condition(k, 699) for k in CONDITIONS}
@@ -115,11 +140,12 @@ class RulesTest(unittest.TestCase):
         self.assertEqual([s.yoy(at[d]) for d in ("2026-11-10", "2026-12-10", "2026-12-11")], [None, 10.0, (10 + 10 - 70) / 3])
 
     def test_loss_at_the_stop_is_at_most_one_percent_of_all_money(self):
-        for noise in (0.001, 0.012, 0.04):
+        for noise in (0.001, 0.012, 0.04, 0.09):
             s = Series(inputs(b=bars(400, noise=noise)))
             for i in range(MIN_BARS, 400, 7):
                 c, stop, pct = s.close[i], s.stop_price(i), s.max_position_pct(i)
                 self.assertTrue(0 < stop < c and 0 < pct <= 10)
+                self.assertTrue(0.84 <= stop / c <= 0.95)  # 最遠 15%（加上一格升降單位），最近 5%
                 self.assertLessEqual(pct * ((c - stop) / c + 0.0058), 1.0)
 
     def test_checks_explain_everything_in_words(self):
@@ -166,10 +192,10 @@ class ForecastTest(unittest.TestCase):
 
     def test_past_moves(self):
         b = [(d, 100.0 + i, 101.0 + i, 99.0 + i, 100.0 + i, 1) for i, d in enumerate(weekdays(30))]
-        flat = [(d, 50.0, 50.0, 50.0, 50.0, 1) for d in weekdays(30)]
-        got = past_moves(Series(inputs(b=b, market=flat[:-1])))  # 大盤晚一天到
+        index = [(d, *[50.0 + i] * 4, 1) for i, d in enumerate(weekdays(30))]
+        got = past_moves(Series(inputs(b=b, market=index[:-1])))  # 大盤晚一天到
         self.assertEqual((got["5"], got["60"], got["up_days20"], got["down_days20"], got["worst_drop_pct"]), (4.0, None, 20, 0, 0.0))
-        self.assertAlmostEqual(got["vs_market20"], (128 / 108 - 1) * 100, places=1)
+        self.assertAlmostEqual(got["vs_market20"], (128 / 108 - 78 / 58) * 100, places=1)
         self.assertEqual(worst_drop([1, 2, 1, 3, 2.4], list("abcde")), {"pct": 50.0, "from": "b", "to": "c"})
 
     def test_answers_count_dividends(self):
@@ -178,6 +204,11 @@ class ForecastTest(unittest.TestCase):
         self.assertAlmostEqual(realised(s, b[2][0], 5), 0.0)
         self.assertIsNone(realised(s, b[8][0], 5))
         self.assertIsNone(realised(s, "2026-12-12", 5))
+
+    def test_range_leaves_the_asked_share_outside(self):
+        m = model()["5"] | {"intercept": 0.0, "coef": [0.0] * len(FEATURES), "resid": [(q - 50) / 10 for q in range(101)]}
+        got = lambda **more: [round(math.log(1 + outlook([None] * len(FEATURES), 0.1, m | more)[k] / 100), 6) for k in ("low_pct", "high_pct")]
+        self.assertEqual((got(), got(outside=0.1)), ([-0.4, 0.4], [-0.45, 0.45]))
 
     def test_share_above(self):
         self.assertEqual([share_above([0, 1, 2], v) for v in (-1, 0, 0.5, 1, 3)], [1, 1, 0.75, 0.5, 0])
@@ -204,6 +235,12 @@ class EngineTest(unittest.TestCase):
         q = SimpleNamespace(price=98, open=100, high=105, low=95, prev_close=100)
         self.assertEqual([engine.fill(order(limit=x), q) for x in (96, 99, None)], [None, 98, 100])
         self.assertIsNone(engine.fill(order(limit=120), SimpleNamespace(price=110, open=110, high=110, low=110, prev_close=100)))  # 漲停買不到
+        falling = SimpleNamespace(price=90, open=95, high=95, low=90, prev_close=100)
+        self.assertIsNone(engine.fill(order("sell", limit=80), falling))  # 跌停賣不掉
+        self.assertEqual(engine.fill(order(limit=95), falling), 90)
+        self.assertEqual(engine.fill(order("sell", limit=80, symbol="00646.TW"), falling), 90)  # 買國外股票的 ETF 沒有 10% 限制
+        self.assertIsNone(engine.fill(order("sell", limit=80, symbol="0050.TW"), falling))
+        self.assertEqual(engine.fill(order(limit=95), SimpleNamespace(price=90, open=95, high=95, low=90, prev_close=None)), 90)  # 剛上市沒有昨天的價格
         self.assertIsNone(engine.fill(order(limit=120), SimpleNamespace(price=None, open=None, high=None, low=None, prev_close=100)))
 
     def test_order_is_cut_to_the_money_that_is_left(self):
@@ -239,6 +276,35 @@ class EngineTest(unittest.TestCase):
         # 減資：每 10 股換 4 股，每股新股退 15 元，等於每股舊股退 6 元
         cut = engine.state(trades, engine.events("0050.TW", {"2025-03-03": 15.0}, {"2025-03-03": 0.4}))
         self.assertEqual((cut["cash"], cut["positions"]["0050.TW"]["shares"]), (100_000 - 20_028 + 600, 40))
+
+    def test_order_follows_the_dividend_and_split_of_the_day_it_fills(self):
+        day, s = "2026-01-05", engine.state([])
+        for event, price, stop, shares in ((("cash", 8.0), 92, 82, 100), (("split", 2.0), 50, 45, 200)):
+            t = engine.settle(s, order(stop=90.0), price, day, [(day, "2330.TW", *event), (day, "2317.TW", "cash", 50.0)])
+            self.assertEqual((t["stop"], t["shares"]), (stop, shares))
+        typed = engine.settle(s, order(limit=60, stop=90.0), 50, day, [(day, "2330.TW", "split", 2.0)])
+        self.assertEqual((typed["shares"], typed["stop"]), (100, 45))  # 自己填的股數不改
+        self.assertIsNone(engine.settle(s, order(), 50, day, [(day, "2330.TW", "split", 2.0)])["stop"])
+
+    def test_buying_more_without_a_stop_keeps_the_old_one(self):
+        t = {"day": "2026-01-02", "symbol": "2330.TW", "side": "buy", "shares": 10, "price": 100, "fee": 1, "tax": 0, "stop": 90.0}
+        self.assertEqual([engine.state([t, t | {"stop": x}])["positions"]["2330.TW"]["stop"] for x in (None, 95.0)], [90.0, 95.0])
+
+    def test_small_correction_of_a_stock_dividend_keeps_the_account_open(self):
+        buy = {"day": "2026-01-02", "symbol": "2330.TW", "side": "buy", "shares": 1000, "price": 50, "fee": 71, "tax": 0}
+        sell = buy | {"day": "2026-03-02", "side": "sell", "shares": 1050}
+        for ratio, ok in ((1.05, True), (1.0496, True), (1.0, False)):
+            split = [("2026-02-02", "2330.TW", "split", ratio)]
+            if ok:
+                self.assertEqual(engine.state([buy, sell], split)["positions"], {})
+            else:
+                with self.assertRaises(ValueError):
+                    engine.state([buy, sell], split)
+
+    def test_cash_never_goes_below_zero_when_the_fee_is_bigger_than_the_sale(self):
+        s = {"cash": 0, "positions": {"2330.TW": {"shares": 1, "cost": 5, "avg": 5.0, "stop": None, "since": "", "last": ""}}}
+        engine.apply_trade(s, engine.settle(s, order("sell", 1), 0.5, "2026-01-05"))
+        self.assertEqual(s, {"cash": 0, "positions": {}})
 
     def test_random_trading_always_balances(self):
         for seed in range(20):
@@ -284,6 +350,11 @@ class EngineTest(unittest.TestCase):
         for o in orders:
             engine.apply_trade(s, engine.settle(s, o, price[o["symbol"]], "2026-01-05"))
         self.assertEqual(engine.demo_orders(s, "2026-01-06", price, 100, good, True), [])
+        small = {"cash": 12_000, "positions": {"0050.TW": {"shares": 880, "cost": 88_000, "avg": 100.0, "stop": None, "since": "", "last": "2026-01-05"}}}
+        self.assertEqual([o["shares"] for o in engine.demo_orders(small, "2026-01-06", price, 100, good, True)], [200, 40])  # 第二檔只能用剩下的錢
+        held = {"cash": 85_000, "positions": {"2330.TW": {"shares": 300, "cost": 15_000, "avg": 50.0, "stop": 45.0, "since": "", "last": ""}}}
+        bought = [o["shares"] for o in engine.demo_orders(held, "2026-01-06", price, 100, good, True, max_stocks=3) if o["symbol"] != "0050.TW"]
+        self.assertEqual(bought, [100])  # 個股已經占 15%，合計不能超過兩成
         price["2330.TW"] = 44.9
         sells = engine.demo_orders(s, "2026-01-06", price, 100, [{"symbol": "2317.TW", "verdict": "avoid"}], False)  # 規則沒通過也要能賣
         self.assertEqual([(o["symbol"], o["side"]) for o in sells], [("2330.TW", "sell"), ("2317.TW", "sell")])
@@ -332,15 +403,83 @@ class StudyTest(unittest.TestCase):
             last = study.replay(self.series, {y: {"2300.TW"} for y in range(2024, 2027)}, self.start, end, **study.RULES_ONLY)["trades"][-1]
         self.assertEqual((last["side"], last["price"]), ("sell", s.close[-1]))
 
+    def test_replay_moves_the_stop_when_an_order_fills_on_the_dividend_day(self):
+        k = 401
+        b = [x if i < k else (x[0], *(p - 8 for p in x[1:5]), x[5]) for i, x in enumerate(bars(700, seed=10))]
+        s = Series(inputs("2300.TW", b=b, dividends={b[k][0]: 8.0}))
+        with patch.object(Series, "verdict", lambda self, i: ENTER if i == k - 1 else "wait"):
+            got = study.replay(self.series | {"2300.TW": s}, {2026: {"2300.TW"}, 2025: {"2300.TW"}}, b[k - 2][0], b[k][0], **study.RULES_ONLY)
+        self.assertEqual([t["stop"] for t in got["trades"]], [round(s.stop_price(k - 1) - 8, 2)])
+
+    def test_stock_halted_at_the_end_is_not_delisted(self):
+        with patch.object(Series, "verdict", return_value=ENTER):
+            for last, sold in ((690, False), (650, True)):
+                s = Series(inputs("2300.TW", b=bars(700, seed=10)[:last]))
+                got = study.replay({k: v for k, v in self.series.items() if k in (INDEX, "0050.TW")} | {"2300.TW": s}, {2026: {"2300.TW"}}, "2026-06-01", MARKET[-1][0], **study.RULES_ONLY)
+                self.assertEqual("下市" in got["trades"][-1]["reason"], sold)
+                self.assertEqual("2300.TW" in got["state"]["positions"], not sold)
+
+    def test_rule_returns_start_at_the_next_open_and_pay_costs(self):
+        s = Series(inputs("2301.TW", b=[(d, o * 1.01, h * 1.02, l, c, v) for d, o, h, l, c, v in bars(700, seed=11)]))  # 開盤比前一天收盤高
+        day, i = s.days[300], 300
+        row = study.rule_rows(s, {day}, self.universe, MARKET[-1][0])[0]
+        self.assertAlmostEqual(row["ret"], (s.close[i + 20] / s.bars[i + 1][1] - 1) * 100 - 0.6)
+        self.assertEqual(row["known"], s.days[320])
+
+    def test_forecast_passes_only_with_all_conditions(self):
+        def scored(pairs):
+            return study.score([{"day": f"{k:04}", "est_pct": e, "actual": a, "average": 0.0, "low_pct": -2, "high_pct": 0.5} for k, (e, a) in enumerate(pairs)], 5)
+        good = scored([(0.5, 1), (-0.5, -1)] * 50)
+        self.assertEqual((good["passed"], good["direction_pct"], good["always_up_pct"], good["hit_pct"]), (True, 100, 50, 50))
+        far = scored([(5, 1), (-5, -1)] * 50)  # 方向全對，但差距比猜 0% 還大
+        self.assertEqual((far["passed"], far["direction_pct"], far["t"] >= 2), (False, 100, True))
+        lucky = scored([(0.01, 1)] * 60 + [(0.01, -1)] * 39 + [(-0.01, -1)])  # 只多猜對一天，可能是運氣
+        self.assertTrue(not lucky["passed"] and lucky["mae_pct"] <= 1 and lucky["direction_pct"] > lucky["always_up_pct"] and lucky["t"] < 2)
+
+    def test_overlapping_periods_count_as_less_evidence(self):
+        rng = random.Random(4)
+        x = [v for v in (rng.gauss(0.5, 1) for _ in range(40)) for _ in range(4)]
+        days = {f"{k:04}": [v] for k, v in enumerate(x)}
+        naive = sum(x) / len(x) / (math.sqrt(sum((v - sum(x) / len(x)) ** 2 for v in x)) / len(x))
+        self.assertLess(study.clustered(days, 20)[1], naive * 0.7)
+        rows = [{"day": d, "ret": r, "good": g} for d, (v,) in days.items() for r, g in ((v, True), (-v, False))]
+        self.assertAlmostEqual(study.excess(rows, lambda r: r["good"])[1], study.clustered(days, 20)[1])
+
+    def test_etf_has_its_own_errors_and_its_own_average(self):
+        def rows(seed, noise, up):
+            rng = random.Random(seed)
+            return [{"day": d, "known": d, "x": [rng.gauss(0, 1)] * len(FEATURES), "sigma": 0.1, "move": m, "actual": m * 100}
+                    for d in weekdays(1000)[::5] for m in [rng.gauss(up, noise)]]
+        with patch.object(study, "TEST_YEAR", 2026):
+            (stocks, _), (etf, _) = study.walk_forward(rows(1, 0.1, 0.0), funds := rows(2, 0.01, 0.05), 5)
+        width = lambda ps: sum(p["high_pct"] - p["low_pct"] for p in ps) / len(ps)
+        self.assertLess(width(etf) * 3, width(stocks))
+        past = [r["actual"] for r in funds if r["known"] < "2026"]
+        self.assertAlmostEqual(etf[0]["average"], sum(past) / len(past))
+
+    def test_range_learns_only_from_known_outcomes(self):
+        days, m = weekdays(400), model()["5"] | {"intercept": 0.0, "coef": [0.0] * len(FEATURES), "average": 0.0}
+        def rows(until, wild):  # 20 天後才知道結果
+            return [{"day": d, "known": days[min(i + 20, 399)], "x": [None] * len(FEATURES), "sigma": 0.1, "actual": 900.0 if wild else 0.0} for i, d in enumerate(days[:until])]
+        years = dict.fromkeys(range(2024, 2027), m)
+        wild, outside = study.follow(rows(300, True), years)
+        calm, narrow = study.follow(rows(300, False), years)
+        self.assertEqual((outside, narrow), (0.02, 0.4))  # 一直猜錯就放寬到底，一直猜對就收窄，但有上下限
+        self.assertEqual({p["high_pct"] for p in wild[:21]}, {p["high_pct"] for p in calm[:20]} | {wild[20]["high_pct"]})
+        self.assertEqual(wild[19]["high_pct"], calm[19]["high_pct"])
+        self.assertGreater(wild[20]["high_pct"], calm[20]["high_pct"])
+        part, _ = study.follow(rows(150, True), years)
+        self.assertEqual([p["low_pct"] for p in part], [p["low_pct"] for p in wild[:150]])
+
     def test_each_year_is_estimated_without_later_data(self):
         sampled = {d for d in weekdays(2400)[::5]}
         s = Series(inputs(b=bars(2400), market=bars(2400, seed=2)))
         rows = [r for k in range(5) for r in study.samples(s, sampled, {y: {s.symbol} for y in range(2017, 2027)}, END.isoformat())[5]]
         funds = rows[: len(rows) // 5]
-        early, _ = study.walk_forward([r for r in rows if r["day"] < "2022"], funds, 5)
+        (early, _), _ = study.walk_forward([r for r in rows if r["day"] < "2022"], funds, 5)
         spoiled = [r if r["known"] < "2021" else r | {"move": 0.4, "actual": 50.0} for r in rows]
-        late, _ = study.walk_forward(spoiled, funds, 5)
-        pick = lambda ps: [(p["day"], p["est_pct"], p["low_pct"]) for p in ps if p["day"] < "2022"]
+        (late, _), _ = study.walk_forward(spoiled, funds, 5)
+        pick = lambda ps: [(p["day"], p["est_pct"], p["day"] > "2021" or p["low_pct"]) for p in ps if p["day"] < "2022"]  # 範圍在 2021 年當中會繼續修正
         self.assertEqual(pick(early), pick(late))
         self.assertGreater(len(early), 100)
 
@@ -366,10 +505,16 @@ class StudyTest(unittest.TestCase):
         slow = {f"{k:04}": [rng_] for k, rng_ in enumerate(v for v in (rng.gauss(0.3, 1) for _ in range(10)) for _ in range(12))}
         self.assertLess(abs(study.clustered(slow, 60)[1]), 5)
 
-    def test_rules_must_beat_the_etf(self):
-        etf = {"return_pct": 100.0, "drawdown_pct": 30.0}
-        for t, rules, ok in ((2.5, (120, 40), True), (1.0, (120, 40), False), (2.5, (80, 28), False), (2.5, (90, 15), True), (2.5, (-5, 1), False)):
-            self.assertEqual(study.rules_pass(t, dict(zip(("return_pct", "drawdown_pct"), rules)), etf, 5), ok, rules)
+    def test_rules_must_earn_more_than_the_etf(self):
+        for t, rules_pct, etf_pct, ok in ((2.5, 120, 100, True), (1.9, 120, 100, False), (2.5, 15, 178, False), (2.5, -5, -20, False)):
+            self.assertEqual(study.rules_pass(t, {"return_pct": rules_pct, "drawdown_pct": 1.0}, {"return_pct": etf_pct, "drawdown_pct": 34.0}), ok)
+
+    def test_weekly_run_never_changes_the_decision_about_the_rules(self):
+        for luck in (True, False):
+            with patch.multiple(study, TEST_YEAR=2026, VERIFY="2026-01-01", rules_pass=lambda *a: luck), patch("sys.stderr"):
+                got = study.study(self.series, self.universe)
+            self.assertEqual((got["rules"]["passed"], got["rules"]["decided"], got["replay"]["stocks_used"]), (rules.PASSED, rules.DECIDED, rules.PASSED))
+            self.assertEqual(tuple(c["key"] for c in got["rules"]["conditions"] if c["used"]), rules.USED)
 
     def test_weekly_run_continues_with_old_data_when_the_download_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -400,6 +545,10 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(got["replay"]["curve"][-1][0], MARKET[-1][0])
         self.assertEqual(len(estimate(self.series["2301.TW"], got["model"])), 3)
         self.assertEqual(got["replay"]["stocks_used"], got["rules"]["passed"])
+        first = next(i for i, b in enumerate(MARKET) if b[0] >= "2026-01-01")
+        self.assertLess(got["rules"]["design"]["to"], MARKET[first - 20][0])  # 挑條件時不可以用到驗證期的結果
+        self.assertGreaterEqual(got["rules"]["verify"]["from"], "2026-01-01")
+        self.assertGreater(got["rules"]["design"]["all"]["stock_days"], 0)
 
 
 if __name__ == "__main__":
