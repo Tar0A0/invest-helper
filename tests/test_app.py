@@ -285,6 +285,42 @@ class ScheduleTest(AppCase):
         self.tick("2026-12-31T21:30")
         self.assertIn("拿以前的估計和實際漲跌對答案", [x["text"] for x in self.service.today()["log"]])
 
+    def test_finds_are_followed_up_by_themselves(self):
+        k = DAYS.index("2026-12-23")
+        d, o, h, low, c, v = self.market.bars["1105.TW"][k]
+        self.market.bars["1105.TW"][k] = (d, o, h, low, c, v * 4)
+        self.tick("2026-12-23T23:00")
+        week = self.service.today()["follow"]["5"]
+        noted = self.rows("SELECT * FROM found WHERE day = '2026-12-23'")
+        self.assertIn({"day": "2026-12-23", "symbol": "1105.TW", "key": "volume"}, noted)
+        self.assertEqual((week["day"], week["waiting"], week["next"]), (None, len({r["symbol"] for r in noted}), "2026-12-31"))
+        with patch.dict("stockmate.rules.FINDS", {"volume": 0.5}):  # 下一次開盤以後改門檻，不能回頭改當時找到什麼
+            self.now = moment("2026-12-24T10:00")
+            self.service._analyse_many(["1105.TW", "1106.TW"], "2026-12-23", "night")
+        self.assertEqual(self.rows("SELECT * FROM found WHERE day = '2026-12-23'"), noted)
+
+        self.now = moment("2026-12-31T14:10")  # 自己的股票先對好答案，整個股市還沒到齊
+        with patch.object(self.market, "visible", return_value=False), patch.object(sources, "fetch_market_prices", return_value=([], {}, [])):
+            self.tick()
+        self.assertIsNone(self.service._follow()["5"]["day"])
+        self.tick("2026-12-31T21:30")
+        today = self.service.today()
+        week, month = today["follow"]["5"], today["follow"]["20"]
+        self.assertEqual((week["day"], week["due"], week["days"], month["day"]), ("2026-12-23", "2026-12-31", 1, None))
+        volume, gain = next(x for x in week["kinds"] if x["key"] == "volume"), lambda s: (ALL[s][DAYS.index("2026-12-31")][4] / ALL[s][k][4] - 1) * 100
+        others = [gain(s) for s in {r["symbol"] for r in self.rows("SELECT symbol FROM forecasts WHERE day = '2026-12-23'")} if not s.startswith(("00", "^")) and s != "1105.TW"]
+        self.assertEqual([r["symbol"] for r in volume["rows"]], ["1105.TW"])
+        self.assertAlmostEqual(volume["rows"][0]["pct"], gain("1105.TW"), delta=0.02)
+        self.assertAlmostEqual(volume["other_pct"], sum(others) / len(others), delta=0.02)
+        self.assertEqual((volume["better"], volume["total"]["times"]), (int(gain("1105.TW") > sum(others) / len(others)), 1))
+        self.assertIn("回頭看以前找到的事後來怎麼了", [x["text"] for x in today["log"]])
+        self.assertEqual(self.start(self.service.store).follow, self.service.follow)  # 重開以後一樣
+        with self.service.store.db() as conn:
+            conn.execute("UPDATE forecasts SET due = NULL, actual = NULL WHERE symbol = '1105.TW'")  # 停牌：等不到結果要說出來，不能默默漏掉
+            conn.execute("UPDATE forecasts SET due = '2027-01-08' WHERE symbol = '1106.TW' AND day = '2026-12-23' AND days = 5")  # 一檔晚到，不能把整批的日期改掉
+        late = self.service._follow()["5"]
+        self.assertEqual((week["halted"], late["halted"], late["due"]), (0, 1, "2026-12-31"))
+
     def test_new_finds_threshold_recalculates_saved_analyses(self):
         self.evening()
         with patch.dict("stockmate.rules.FINDS", {"volume": 0.5}):

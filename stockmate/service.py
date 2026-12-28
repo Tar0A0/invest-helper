@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -33,12 +34,14 @@ from stockmate.plan import QUESTIONS, make_plan
 from stockmate.practice import Practice, reference_price
 from stockmate.rules import ENTER, FINDS, WAIT, Series, money
 from stockmate.store import Store
+from stockmate.study import aftermath
 
 log = logging.getLogger("stockmate")
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parent
 UPDATED = 3  # 結束代碼：程式改版，請 __main__ 重開
 TOP = 200
+FOLLOW = (5, 20)  # 自動找到的事，幾個交易日後回頭看
 BACKUPS = 7
 RETRY = 1800  # 資料還沒公布時，隔多久再問一次
 PUBLISHED = {"valuation": (16, 30), "chips": (18, 0), "margin": (20, 30)}  # 當天的檔案幾點起才有
@@ -134,6 +137,7 @@ class Service:
         self.holidays = {r["day"]: r["name"] for r in store.rows("SELECT * FROM holidays")}
         self.names = {r["symbol"]: r for r in store.rows("SELECT * FROM companies")}
         self.rows = {r["symbol"]: json.loads(r["data"]) | {"day": r["day"], "stage": r["stage"]} for r in store.rows("SELECT * FROM analyses")}
+        self.follow = self._follow()
         self._locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._tried: dict[str, float] = {}
         self._no_trade: set[tuple[str, str]] = set()  # （代號, 日期）：那天確定沒有交易
@@ -465,6 +469,8 @@ class Service:
                                  ON CONFLICT (symbol, day, days) DO UPDATE SET close = excluded.close, est_pct = excluded.est_pct, up_pct = excluded.up_pct,
                                  low = excluded.low, high = excluded.high WHERE est_pct IS NOT NULL AND due IS NULL""",
                               [(s, day, e["days"], r["close"], e["est_pct"], e["up_pct"], e["low"], e["high"]) for s, r in rows.items() if r["day"] == day for e in r["forecast"]])
+                c.executemany("DELETE FROM found WHERE day = ? AND symbol = ?", [(day, s) for s, r in rows.items() if r["day"] == day])  # 晚上多了法人資料，整檔重記
+                c.executemany("INSERT INTO found VALUES (?, ?, ?)", [(day, s, key) for s, r in rows.items() if r["day"] == day for key in r["finds"]])
             c.executemany("UPDATE forecasts SET due = ?, actual = ? WHERE symbol = ? AND day = ? AND days = ?", checked)
         self.rows = self.rows | rows
         return [s for s, r in rows.items() if r["day"] == day]
@@ -555,6 +561,7 @@ class Service:
             c.execute(f"DELETE FROM analyses WHERE day < ? AND symbol NOT IN ({','.join('?' * len(own))})", (day, *own))
         self.rows = {s: r for s, r in self.rows.items() if r["day"] >= day or s in own}
         self._finish("close", day, f"{len(fresh)} 檔")
+        self.follow = self._follow()
         return None
 
     def _missing_files(self, day: str) -> list[tuple[str, str]]:
@@ -597,6 +604,7 @@ class Service:
             return False
         fresh = self._analyse_many([s for s, r in self.rows.items() if r["day"] == day], day, "night")
         self._finish("night", day, f"{len(fresh)} 檔")
+        self.follow = self._follow()
         return None
 
     def _remodel(self) -> bool | None:
@@ -607,6 +615,7 @@ class Service:
         if not self.done("close", day):
             return False
         self._analyse_many(list(self.rows), day, "night" if self.done("night", day) else "close")
+        self.follow = self._follow()
         self.save_setting("model", mark)
         return None
 
@@ -1050,7 +1059,7 @@ class Service:
         return {"day": day, "stage": day and ("night" if self.done("night", day) else "close"), "task": self._task(notes, breadth, seen), "breadth": breadth,
                 "index": index and {"close": index["close"], "pct": index["pct"]}, "mine": [self._row(s, warned) for s in self.mine() if s in rows],
                 "top": [self._row(s, warned) for _, s in ranked[:5]], "bottom": [self._row(s, warned) for _, s in ranked[::-1][:5]], "analysed": len(stocks),
-                "scan": sorted(([s, rows[s]["pct"] or 0] for s in looked), key=lambda x: -x[1]), "finds": self._found(looked, warned, day) if looked else [], "log": self._log(day) if day else [],
+                "scan": sorted(([s, rows[s]["pct"] or 0] for s in looked), key=lambda x: -x[1]), "finds": self._found(looked, warned, day) if looked else [], "follow": self.follow, "log": self._log(day) if day else [],
                 "trusted": {h: bool(t["passed"]) for h, t in self.study["forecast_test"].items()}, "accuracy": self.accuracy("stock"), "events": events,
                 "digest": digest[0] | {"unknown": json.loads(digest[0]["unknown"])} if digest else None, "digest_error": self.digest_error, "demo": self._demo(day) if day else None}
 
@@ -1063,6 +1072,40 @@ class Service:
             hits.sort(key=lambda x: size.get(key, lambda s, v: self.rows[s]["turnover"] or 0)(*x), reverse=True)
             out.append({"key": key, "title": title, "meaning": meaning, "care": care, "past": self._past(tested.get(key)), "count": len(hits) if night or key not in ("buying", "selling") else None, "symbols": [s for s, _ in hits],
                         "rows": [{"symbol": s, "name": self.name_of(s), "pct": self.rows[s]["pct"], "text": coach.find_text(key, v)} for s, v in hits[:5]]})
+        return out
+
+    def _follow(self) -> dict[str, dict[str, Any]]:
+        """自動找到的事，一週和一個月後怎麼了：從找到那天的收盤價算起，和同一天看過的其他股票比。結果沿用估計對答案時算好的漲跌。"""
+        # shortcut: 每次整理都重算最近一年（約 10 萬筆，不到 1 秒），真的變慢時再改成只算新到期的
+        found, out = defaultdict(set), {}
+        for r in self.store.rows("SELECT * FROM found WHERE day >= ?", ((now().date() - timedelta(days=365)).isoformat(),)):
+            found[r["day"], r["symbol"]].add(r["key"])
+        first = min((d for d, _ in found), default="9999")
+        closed = {r["day"] for r in self.store.rows("SELECT day FROM jobs WHERE name = 'close'")}
+        for h in FOLLOW:
+            rows = [r | {"finds": found.get((r["day"], r["symbol"]), set())} for r in self.store.rows(
+                "SELECT symbol, day, due, (actual / close - 1) * 100 AS ret FROM forecasts WHERE days = ? AND day >= ? AND est_pct IS NOT NULL", (h, first)) if kind_of(r["symbol"]) == "stock"]
+            known = defaultdict(list)
+            for r in rows:
+                if r["due"]:
+                    known[r["day"]].append(r)
+            known = {d: v for d, v in known.items() if d in closed and statistics.mode(r["due"] for r in v) <= max(closed)}  # 自己的股票會先算好；整個股市到齊以前不能拿來比
+            day, checked = max(known, default=None), [r for v in known.values() for r in v]
+            waiting = [r["day"] for r in rows if r["finds"] and not r["due"] and r["day"] > (day or "")]  # 比較舊的是停牌，算在 halted
+            due = min(waiting, default=None)
+            for _ in range(h if due else 0):
+                due = self._next_day(due)
+            kinds = []
+            for key, (title, *_) in coach.FOUND.items():
+                if key == "warned":  # 會連續掛好幾天，不是某一天發生的事
+                    continue
+                hits, others = ([r for r in known.get(day, []) if (key in r["finds"]) == hit] for hit in (True, False))
+                other = statistics.fmean(r["ret"] for r in others) if others else None
+                total = aftermath(checked, key, h, sorted(known))
+                kinds.append({"key": key, "title": title, "other_pct": other and round(other, 2), "better": sum(r["ret"] > other for r in hits) if others else 0,
+                              "rows": [{"symbol": r["symbol"], "name": self.name_of(r["symbol"]), "pct": round(r["ret"], 2)} for r in sorted(hits, key=lambda r: -r["ret"])],
+                              "total": {k: total[k] for k in ("times", "mean_pct", "other_pct")}})
+            out[str(h)] = {"day": day, "due": statistics.mode(r["due"] for r in known[day]) if day else None, "halted": sum(bool(r["finds"]) and not r["due"] and r["day"] <= (day or "") for r in rows), "days": len(known), "waiting": len(waiting), "next": due, "kinds": kinds}
         return out
 
     @staticmethod
@@ -1080,6 +1123,9 @@ class Service:
         checked = self.store.rows("SELECT COUNT(*) AS n FROM forecasts WHERE due = ? AND est_pct IS NOT NULL", (day,))[0]["n"]
         if checked and "close" in jobs:
             steps.append({"text": "拿以前的估計和實際漲跌對答案", "at": jobs["close"]["at"], "note": f"{checked} 筆"})
+        followed = self.store.rows(f"SELECT COUNT(*) AS n FROM forecasts f WHERE due = ? AND days IN {FOLLOW} AND EXISTS (SELECT 1 FROM found WHERE day = f.day AND symbol = f.symbol)", (day,))[0]["n"]
+        if followed and "close" in jobs:
+            steps.append({"text": "回頭看以前找到的事後來怎麼了", "at": jobs["close"]["at"], "note": f"{followed} 筆"})
         return sorted(steps, key=lambda x: x["at"])
 
     def _events(self, warned: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:

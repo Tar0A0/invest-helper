@@ -56,6 +56,18 @@ export function rangeGuide(accuracy) {
       h("ul", {}, h("li", {}, h("i", { class: "key-zero" }), h("b", {}, "細線"), "現在的價錢"), h("li", {}, h("i", { class: "key-bar" }), h("b", {}, "長條"), hits == null ? "可能漲跌到哪裡。越長越難猜" : `可能漲跌到哪裡。過去 10 次有 ${hits} 次落在裡面`), h("li", {}, h("i", { class: "key-pin" }), h("b", {}, "粗針"), "股伴的估計"))));
 }
 
+// 一點是一檔股票之後的漲跌，直線是同一天其他股票的平均。同一份清單用同一把尺
+export function strip(rows, other, max) {
+  const at = (v) => 50 + (Math.max(-max, Math.min(max, v)) / max) * 47, stacked = {};
+  const put = (props, left, top) => { const node = h("i", props); node.style.left = `${left}%`; if (top != null) node.style.top = `${top}px`; return node; };
+  return h("div", { class: "strip", role: "img", "aria-label": `${rows.length} 檔，漲最多的 ${pct(rows[0].pct)}，跌最多或漲最少的 ${pct(rows.at(-1).pct)}；其他股票平均 ${pct(other)}` },
+    h("i", { class: "zero" }), put({ class: "others" }, at(other)),
+    rows.map((r) => {
+      const slot = Math.round(at(r.pct) / 2.5), n = (stacked[slot] = (stacked[slot] || 0) + 1);
+      return put({ class: `dot ${r.pct > 0 ? "up" : r.pct < 0 ? "down" : ""}`, title: `${r.name} ${pct(r.pct)}` }, at(r.pct), 23 + (n % 2 ? -1 : 1) * Math.min(18, Math.floor(n / 2) * 6));
+    }));
+}
+
 // 最近的股價畫成一條小線
 export function spark(closes, width = 92, height = 32, label = "") {
   if (!(closes?.length > 1)) return h("span", { class: "spark" });

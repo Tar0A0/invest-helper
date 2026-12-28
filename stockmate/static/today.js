@@ -1,14 +1,14 @@
 // 今天：先一件要做的事，再看整個股市和我的股票
 import { HORIZONS, api, choices, code, dayName, h, memo, move, num, part, pct, phrases, share, taipeiDay, when, why } from "./ui.js";
 import { art, icon, lessonCover } from "./icons.js";
-import { chance, hitTimes, range, rangeGuide, spark, widest } from "./charts.js";
+import { chance, hitTimes, range, rangeGuide, spark, strip, widest } from "./charts.js";
 import { closePath, loadPath, track } from "./path.js";
 
 export async function open(_, getLive) {
   let [data, path] = await Promise.all([api("/api/today"), loadPath()]);
-  let days = String(memo.get("horizon") || 20), side = "top", all = false;
+  let days = String(memo.get("horizon") || 20), side = "top", all = false, after = "5";
   const root = h("div", { class: "page today" });
-  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), scan: part(scanView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), digest: part(digestView), demo: part(demoView) };
+  const parts = { hero: part((...x) => heroView(...x, () => { closePath(); path = null; draw(); })), market: part(marketView), scan: part(scanView), follow: part(followView), mine: part(mineView), extremes: part(extremesView), events: part(eventsView), digest: part(digestView), demo: part(demoView) };
   const picker = choices("看多久以後", "horizon", Object.entries(HORIZONS), days, (next) => {
     days = next;
     memo.set("horizon", days);
@@ -17,6 +17,7 @@ export async function open(_, getLive) {
     setTimeout(() => root.classList.remove("enter"), 1400);
   }, "bare");
   const sides = choices("看哪一邊", "side", [["top", "漲最多"], ["bottom", "跌最多"]], side, (next) => { side = next; draw(); }, "bare full");
+  const later = choices("看多久以後的結果", "after", [["5", HORIZONS[5]], ["20", HORIZONS[20]]].map(([v, t]) => [v, `${t}後`]), after, (next) => { after = next; draw(); }, "bare");
   const more = h("button", { type: "button", class: "link", onclick: () => { all = !all; draw(); } });
 
   function draw() {
@@ -30,6 +31,7 @@ export async function open(_, getLive) {
       hero: parts.hero(taipeiDay(), data.task, path),
       market: parts.market(saved, index(live, data)),
       scan: parts.scan(data.day, data.scan || [], data.finds || [], data.log || [], (data.mine || []).map((r) => r.symbol), live?.work),
+      follow: parts.follow(data.follow?.[after], after),
       mine: parts.mine(withQuotes(data.mine, live), scale(data.mine), trust, dayName(saved?.day), Boolean(live?.watchlist?.length)),
       extremes: parts.extremes(rows.slice(0, all ? 5 : 3), scale([...(data.top || []), ...(data.bottom || [])]), trust, data.analysed),
       events: parts.events(data.events),
@@ -38,6 +40,7 @@ export async function open(_, getLive) {
     };
     if (!root.childNodes.length) root.append(
       nodes.hero, nodes.market, nodes.scan,
+      h("section", { class: "panel follow", "aria-labelledby": "follow" }, h("div", { class: "heading" }, h("h2", { id: "follow" }, "以前找到的，後來怎麼了"), later), nodes.follow),
       h("div", { class: "row" },
         h("div", { class: "side" }, h("section", { class: "mine", "aria-labelledby": "mine" }, h("div", { class: "heading" }, h("h2", { id: "mine" }, "我的股票"), picker), nodes.mine)),
         h("div", { class: "side" }, nodes.events,
@@ -148,6 +151,26 @@ function testView(finds) {
       h("p", {}, "「多漲」是發生這件事的股票，隔天開盤買進、放 20 個交易日（大約一個月），比同一天的其他股票平均多漲幾 %。負的就是比較差。前 5 年是 2017 到 2021 年，後 5 年是 2022 年以後。"),
       h("p", {}, "兩段時間都要同方向，而且不像是運氣，才算通過。就算兩段平均都多漲，如果有時大漲、有時大跌，差別可能只是碰巧，也不算通過。這個標準在看到結果以前就寫好了，沒有為了成績改門檻。表裡的數字還沒扣手續費和稅。"),
       h("p", {}, "檢驗用的是每年成交最多的 60 檔，包含後來下市的。畫面上看的是 200 檔，規模較小的公司結果可能不一樣。同一檔如果連續幾天都發生，每一天各算一次。")));
+}
+
+// 自動追蹤：以前找到的事，時間到了自己回頭看結果。好的壞的全部列出來
+function followView(f, days) {
+  const long = HORIZONS[days], waiting = f?.waiting && h("p", { class: "quiet" }, `${f.day ? "另外" : "已經記下"} ${num(f.waiting, 0)} 檔次正在等結果，${f.day ? "下一批" : "第一批"}最快 ${when(f.next)}收盤後知道。`);
+  if (!f?.day) return h("div", { class: "followed" }, h("p", {}, `股伴找到特別的事以後會先記下來，${long}後自己回頭看漲了還是跌了，不用按按鈕。`), waiting || h("p", { class: "empty" }, "下一次看完整個股市後開始記。"));
+  const seen = f.kinds.filter((k) => k.rows.length), max = Math.max(5, ...seen.flatMap((k) => [k.other_pct, ...k.rows.map((r) => r.pct)]).map(Math.abs));
+  return h("div", { class: "followed" }, h("p", {}, h("b", {}, `${when(f.day)}找到的，到 ${when(f.due)}剛好${long}。`), "一點是一檔股票，直線是同一天其他股票的平均。點開看是哪幾檔。"),
+    h("div", { class: "scale", "aria-hidden": "true" }, h("p", {}, h("span", {}, `跌 ${num(max, 0)}%`), h("span", {}, "沒變"), h("span", {}, `漲 ${num(max, 0)}%`))),
+    h("div", { class: "finds" }, f.kinds.map((k) => (!k.rows.length ? h("p", { class: "none" }, h("span", {}, k.title), h("span", {}, "這一天沒有"))
+      : h("details", { "data-key": `follow ${k.key}` }, h("summary", {}, h("b", {}, k.title), strip(k.rows, k.other_pct, max), h("span", { class: "won" }, `${num(k.rows.length, 0)} 檔有 `, h("b", {}, num(k.better, 0)), " 檔比平均好"), icon("chevron")),
+        h("div", { class: "inside" }, h("p", {}, `同一天的其他股票，${long}後平均${went(k.other_pct)}。`),
+          h("ul", {}, k.rows.map((r) => h("li", {}, h("a", { href: `#look/${r.symbol}` }, r.name, " ", h("small", {}, code(r.symbol))), move(r.pct))))))))),
+    waiting, f.halted > 0 && h("p", { class: "quiet" }, `還有 ${num(f.halted, 0)} 檔次因為股票暫停交易，等不到結果，沒有算進來。`), why(`到目前為止的成績（看了 ${num(f.days, 0)} 天）`, h("div", { class: "scroll", tabindex: "0", role: "group", "aria-label": "追蹤到目前為止的成績表格" }, h("table", {},
+      h("thead", {}, h("tr", {}, [`${long}後`, "幾次", "平均漲跌", "其他股票"].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, f.kinds.map((k) => h("tr", {}, h("th", { scope: "row" }, k.title), h("td", {}, num(k.total.times, 0)), ...["mean_pct", "other_pct"].map((x) => h("td", {}, k.total.times ? pct(k.total[x]) : "還沒有"))))))),
+      h("p", {}, "平均的算法：先算每一天的平均，再把每一天平均起來，才不會被某一天很多檔一起漲跌影響。其他股票只算同一天的，所以每一列不一樣。"),
+      h("p", {}, "從找到那天的收盤價算起，股利也算進去。真的要買最快是隔天，價錢會不一樣，手續費和稅也還沒扣。"),
+      h("p", {}, "只算電腦有打開、股伴當天就記下的，不會事後補。注意和處置股票會連續掛好幾天，所以不追蹤；剛上市、資料太少的股票也不追蹤。")),
+    h("p", { class: "careful" }, icon("care"), "天數還少的時候，好壞很可能只是碰巧，不要照著買賣。"));
 }
 
 // 「僅供參考」和測出來的準確度一定跟在數字旁邊

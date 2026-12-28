@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS holidays (day TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS forecasts (
     symbol TEXT, day TEXT, days INTEGER, close REAL, est_pct REAL, up_pct REAL, low REAL, high REAL, due TEXT, actual REAL,
     PRIMARY KEY (symbol, day, days)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS found (day TEXT, symbol TEXT, key TEXT, PRIMARY KEY (day, symbol, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS analyses (symbol TEXT PRIMARY KEY, day TEXT, stage TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS jobs (name TEXT, day TEXT, at TEXT, note TEXT, PRIMARY KEY (name, day)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY, text TEXT NOT NULL, unknown TEXT NOT NULL);
