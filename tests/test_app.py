@@ -254,7 +254,11 @@ class ScheduleTest(AppCase):
         self.market.bars["1105.TW"][k] = (d, o, h, low, c, v * 4)
         self.service.store.save_rows("warnings", [("1106.TW", "punish", "2026-12-23", "2026-12-29", ""), ("1159.TW", "notice", "2026-12-23", "2026-12-23", "")])
         self.market.night = False
-        self.tick()
+        with patch.object(self.market, "visible", return_value=False), patch.object(sources, "fetch_market_prices", return_value=([], {}, [])):
+            self.tick("2026-12-23T14:10")
+        waiting = self.service.today()  # 只算好自己的股票，還沒看整個股市
+        self.assertEqual((waiting["day"], waiting["scan"], waiting["finds"]), ("2026-12-23", [], []))
+        self.tick("2026-12-23T15:00")
         today = self.service.today()
         finds = {f["key"]: f for f in today["finds"]}
         self.assertEqual((len(today["scan"]), [r["symbol"] for r in finds["volume"]["rows"]], finds["volume"]["rows"][0]["text"]), (today["analysed"], ["1105.TW"], "平常的 4.0 倍"))

@@ -106,7 +106,7 @@ function marketView(b, idx) {
 // 自動分析：一點是一檔看過的股票，打開哪一種，就亮起是哪幾檔
 function scanView(day, scan, finds, log, own, work) {
   const working = work && h("p", { class: "work" }, h("i", { "aria-hidden": "true" }), work);
-  if (!scan.length) return h("section", { class: "panel scan empty-scan" }, h("h2", {}, "股伴自動找到的事"), working || h("p", { class: "empty" }, "收盤後，股伴會自己看完成交最多的 200 檔股票，把特別的事列在這裡。開著就好，不用按按鈕。"));
+  if (!scan.length) return h("section", { class: "panel scan empty-scan" }, h("h2", {}, "股伴自動找到的事"), working || h("p", { class: "empty" }, "等下午整個股市的收盤行情公布，股伴會自己看完成交最多的 200 檔股票，把特別的事列在這裡。開著就好，不用按按鈕。"));
   const special = new Set(finds.flatMap((f) => f.symbols)), dots = Object.fromEntries(scan.map(([s, pct]) => [s, h("i", { class: pct > 0 ? "up" : pct < 0 ? "down" : "" })]));
   const field = h("div", { class: "dots", "aria-hidden": "true" }, Object.values(dots));
   const light = (symbols) => { field.classList.toggle("lit", Boolean(symbols)); for (const [s, dot] of Object.entries(dots)) dot.classList.toggle("on", Boolean(symbols?.includes(s))); };

@@ -1046,10 +1046,11 @@ class Service:
         digest = self.store.rows("SELECT * FROM digests WHERE day = ?", (day,)) if day else []
         index, breadth = rows.get(INDEX), self._breadth()
         events, notes = self._events(warned)
+        looked = stocks if day and self.done("close", day) else []  # 收盤後先算好自己的股票，整個股市看完以前不能說「這一天沒有」
         return {"day": day, "stage": day and ("night" if self.done("night", day) else "close"), "task": self._task(notes, breadth, seen), "breadth": breadth,
                 "index": index and {"close": index["close"], "pct": index["pct"]}, "mine": [self._row(s, warned) for s in self.mine() if s in rows],
                 "top": [self._row(s, warned) for _, s in ranked[:5]], "bottom": [self._row(s, warned) for _, s in ranked[::-1][:5]], "analysed": len(stocks),
-                "scan": sorted(([s, rows[s]["pct"] or 0] for s in stocks), key=lambda x: -x[1]), "finds": self._found(stocks, warned, day) if day else [], "log": self._log(day) if day else [],
+                "scan": sorted(([s, rows[s]["pct"] or 0] for s in looked), key=lambda x: -x[1]), "finds": self._found(looked, warned, day) if looked else [], "log": self._log(day) if day else [],
                 "trusted": {h: bool(t["passed"]) for h, t in self.study["forecast_test"].items()}, "accuracy": self.accuracy("stock"), "events": events,
                 "digest": digest[0] | {"unknown": json.loads(digest[0]["unknown"])} if digest else None, "digest_error": self.digest_error, "demo": self._demo(day) if day else None}
 
