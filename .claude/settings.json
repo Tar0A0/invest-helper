@@ -1,0 +1,28 @@
+{
+  "enabledPlugins": {
+    "trading-skills-analysis@claude-trading-skills": true,
+    "trading-skills-screeners@claude-trading-skills": true,
+    "trading-skills-backtesting@claude-trading-skills": true,
+    "trading-skills-portfolio@claude-trading-skills": true,
+    "financial-analysis@claude-for-financial-services": true,
+    "pitch-agent@claude-for-financial-services": true,
+    "gl-reconciler@claude-for-financial-services": true,
+    "market-researcher@claude-for-financial-services": true,
+    "investment-banking@claude-for-financial-services": true,
+    "equity-research@claude-for-financial-services": true
+  },
+  "extraKnownMarketplaces": {
+    "claude-trading-skills": {
+      "source": {
+        "source": "github",
+        "repo": "tradermonty/claude-trading-skills"
+      }
+    },
+    "claude-for-financial-services": {
+      "source": {
+        "source": "github",
+        "repo": "anthropics/financial-services"
+      }
+    }
+  }
+}
