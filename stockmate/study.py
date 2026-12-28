@@ -20,6 +20,10 @@
 - 例外：漲跌模型在第一次試算後改過結構（誤差分布改用當時的全部訓練資料、平常的漲跌不隨波動放大、0050 的誤差
   分開算），原因是 2019 年只靠 2018 一年的誤差會整批偏低。之後 0050 的「8 成範圍」實際只中 7 成，又加上一條先寫定的
   作法：範圍照以前的命中率放寬或收窄（目標落空 20%、每次修正 0.05，都沿用舊版），個股和 0050 都更接近 8 成才採用。
+- 2026-12-28 修正 ETF 的範圍（60 天只中 72%，下限還比 20 天的高）：0050 只有一檔，60 天的結果有 12 筆互相重疊，同一次漲跌
+  被當成 12 次新證據，範圍忽寬忽窄。改成每次修正的幅度除以重疊筆數，並照真正獨立的段數放寬（few）。看修正後的結果以前先寫定：
+  20 和 60 天都更接近 8 成、5 天仍在 77% 到 83%、區間分數（Winkler）沒有變差 5% 以上才採用。結果 5、20、60 天命中
+  80.1%、78.9%、80.5%（原本 80.1%、78.6%、72.3%）；2023 年以後的 60 天是 76%，仍偏低。個股一天有 60 檔可平均，原本就接近 8 成，不改。
 - 自動找到的事（rules.Series.finds，2026-12-28 看結果以前寫定）：成交量變大、一年新高、一年新低、大機構連續買、連續賣，共 5 種。
   門檻就是畫面上用的，不為了成績調整。每年的 60 檔、每個交易日都看；當天收盤後（法人是晚上）知道，隔天開盤買，5、20、60 個
   交易日後收盤賣，和同一天買「沒有發生這件事」的其他股票的平均比。兩邊都不扣費用，因為要看的是差別。
@@ -160,12 +164,19 @@ def train(rows: list[dict], funds: list[dict], h: int) -> dict:
         return {"intercept": base, "resid": quantiles([(r["move"] - base) / r["sigma"] - math.sumprod(model["coef"], standardise(r["x"], model["mean"], model["sd"]))
                                                        for r in part])}
 
-    return model | group(rows) | {"etf": group(funds)}
+    periods = len({r["day"] for r in funds}) * STEP / h  # 每 STEP 天取樣一次，扣掉重疊後真正獨立的段數
+    return model | group(rows) | {"etf": group(funds) | {"periods": periods}}
 
 
-def follow(rows: list[dict], models: dict[int, dict]) -> tuple[list[dict], float]:
+def few(outside: float, periods: float) -> float:
+    """樣本少的時候，看過的最大漲跌通常不夠大，範圍要放寬（conformal prediction 的有限樣本修正）。"""
+    return max(0.02, outside - (2 - outside) / periods)
+
+
+def follow(rows: list[dict], models: dict[int, dict], overlap: float = 1) -> tuple[list[dict], float]:
     """一天一天估計，等結果出來再修正範圍：太常落在外面就放寬，太少就收窄。每一步只用那天已經知道的結果。
 
+    overlap：前後幾筆結果互相重疊。只有一檔時，重疊的幾筆其實是同一次漲跌，每筆只能修正幾分之一。
     回傳（每筆估計, 目前該留在範圍外的比例）。
     """
     out: list[dict] = []
@@ -175,12 +186,13 @@ def follow(rows: list[dict], models: dict[int, dict]) -> tuple[list[dict], float
     def learn(today: str) -> None:
         nonlocal outside
         while waiting and waiting[0][0] <= today:
-            outside = min(0.4, max(0.02, outside + LEARNING_RATE * (MISS - waiting.pop(0)[1])))
+            outside = min(0.4, max(0.02, outside + LEARNING_RATE / overlap * (MISS - waiting.pop(0)[1])))
 
     for day, group in groupby(sorted(rows, key=lambda r: r["day"]), key=lambda r: r["day"]):
         if model := models.get(int(day[:4])):
             learn(day)
-            guesses = [r | outlook(r["x"], r["sigma"], model | {"outside": outside}) | {"average": model["average"]} for r in group]
+            left_out = few(outside, model["periods"]) if "periods" in model else outside
+            guesses = [r | outlook(r["x"], r["sigma"], model | {"outside": left_out}) | {"average": model["average"]} for r in group]
             waiting.append((max(g["known"] for g in guesses), sum(not inside(g) for g in guesses) / len(guesses)))
             out += guesses
     learn("9999")
@@ -194,7 +206,7 @@ def walk_forward(rows: list[dict], funds: list[dict], h: int) -> tuple[tuple[lis
         past, past_funds = ([r for r in part if r["known"] < f"{year}-01-01"] for part in (rows, funds))
         model, average = train(past, past_funds, h), lambda part: {"average": statistics.fmean(r["actual"] for r in part)}
         stocks[year], etf[year] = model | average(past), model | model["etf"] | average(past_funds)
-    return follow(rows, stocks), follow(funds, etf)
+    return follow(rows, stocks), follow(funds, etf, h / STEP)
 
 
 def inside(p: dict) -> bool:
@@ -382,7 +394,7 @@ def study(series: dict[str, Series], universe: dict[int, set[str]]) -> dict:
         tests[str(h)] = stock_score | {"etf": etf_score}
         model[str(h)] = {k: short(final[k]) for k in ("mean", "sd", "coef", "resid")} | {
             "intercept": final["intercept"], "passed": stock_score["passed"], "outside": outside,
-            "etf": {"outside": fund_outside, "intercept": final["etf"]["intercept"], "resid": short(final["etf"]["resid"]), "passed": etf_score["passed"]}}
+            "etf": {"outside": few(fund_outside, final["etf"]["periods"]), "intercept": final["etf"]["intercept"], "resid": short(final["etf"]["resid"]), "passed": etf_score["passed"]}}
 
     rows = [r for s in picked for r in rule_rows(s, sampled, universe, end)]
     design, verify = [r for r in rows if r["known"] < VERIFY], [r for r in rows if r["day"] >= VERIFY]

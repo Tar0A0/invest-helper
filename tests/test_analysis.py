@@ -496,6 +496,14 @@ class StudyTest(unittest.TestCase):
         part, _ = study.follow(rows(150, True), years)
         self.assertEqual([p["low_pct"] for p in part], [p["low_pct"] for p in wild[:150]])
 
+    def test_one_etf_does_not_count_the_same_move_many_times(self):
+        days, m = weekdays(400), model()["5"] | {"intercept": 0.0, "coef": [0.0] * len(FEATURES), "average": 0.0}
+        rows = [{"day": d, "known": d, "x": [None] * len(FEATURES), "sigma": 0.1, "actual": 900.0} for d in days[:4]]
+        left = lambda *more: study.follow(rows, dict.fromkeys(range(2024, 2027), m), *more)[1]
+        self.assertAlmostEqual(left(), 0.04)  # 4 天都落在外面，每次修正 0.05 × 0.8
+        self.assertAlmostEqual(left(4), 0.16)  # 4 筆互相重疊，合起來只算一次
+        self.assertEqual([round(study.few(0.2, n), 3) for n in (8, 40, 1e9)], [0.02, 0.155, 0.2])  # 獨立的段數越少，範圍越寬
+
     def test_each_year_is_estimated_without_later_data(self):
         sampled = {d for d in weekdays(2400)[::5]}
         s = Series(inputs(b=bars(2400), market=bars(2400, seed=2)))
