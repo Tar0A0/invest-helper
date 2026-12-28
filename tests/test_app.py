@@ -791,14 +791,15 @@ class PracticeTest(AppCase):
         self.now = moment("2026-12-24T10:00")
         first = replace(self.quote("0050.TW"), price=89.5, time="2026-12-24T10:00:00+08:00", day="2026-12-24")
         answers = [first, replace(first, price=88.0, time="2026-12-24T09:58:00+08:00"), replace(first, price=None, time="2026-12-24T10:01:00+08:00"),
-                   replace(first, price=None, day="2026-12-28", time="2026-12-28T09:00:00+08:00")]
+                   replace(first, price=None, day="2026-12-28", time="2026-12-28T09:00:00+08:00"), replace(first, time="2026-12-24T13:30:00+08:00"),
+                   replace(first, price=90.0, day="2026-12-28", time="2026-12-28T08:59:55+08:00")]
         seen = []
         for answer in answers:
             with patch.object(sources, "fetch_quotes", return_value={"0050.TW": answer}), patch.object(self.service, "session", return_value={"state": "open"}):
                 self.service._update_quotes()
             q = self.service.quotes["0050.TW"]
             seen.append((q.price, q.time[8:16]))
-        self.assertEqual(seen, [(89.5, "24T10:00"), (89.5, "24T10:00"), (89.5, "24T10:01"), (None, "28T09:00")])
+        self.assertEqual(seen, [(89.5, "24T10:00"), (89.5, "24T10:00"), (89.5, "24T10:01"), (None, "28T09:00"), (None, "28T09:00"), (90.0, "28T08:59")])
 
     def test_stale_quote_and_waiting_practice_stop_sell(self):
         self.service.order("2330.TW", "buy", 10, float(math.ceil(self.bar("2330.TW", "2026-12-23")[4] * 1.03)))

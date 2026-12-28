@@ -82,7 +82,7 @@ def load_study(path: Path) -> dict[str, Any]:
 
 def newer(old: sources.Quote | None, new: sources.Quote) -> sources.Quote | None:
     """證交所有好幾台伺服器，忙的時候會回比剛才更舊的報價（回傳 None），或漏掉最後成交價（沿用同一天的）。"""
-    if old and new.time < old.time:
+    if old and new.time < old.time and (old.price or new.day < old.day):  # 同一天還沒有價格時，第一筆成交一定要收
         return None
     return replace(new, price=old.price) if old and old.day == new.day and new.price is None else new
 
