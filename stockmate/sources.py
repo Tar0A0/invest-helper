@@ -24,7 +24,7 @@ from stockmate.market import INDEX, TAIPEI
 
 Bar = tuple[str, float, float, float, float, int]  # 日期、開、高、低、收、量（股）
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-GAPS = {"www.twse.com.tw": 2.0, "www.tpex.org.tw": 0.5, "mis.twse.com.tw": 1.0}  # 同一主機兩次連線至少隔幾秒，太密會被證交所封鎖
+GAPS = {"www.twse.com.tw": 2.0, "www.tpex.org.tw": 0.5, "mis.twse.com.tw": 2.0}  # 同一主機兩次連線至少隔幾秒，太密會被證交所封鎖
 CODE = re.compile(r"00\d{2,4}[A-Z]?|[1-9]\d{3}[A-Z]?|91\d{4}")  # 股票、ETF、存託憑證；不含權證與債券
 
 
@@ -161,8 +161,21 @@ def count_breadth(quotes: dict[str, Quote]) -> dict[str, Any] | None:
 
 
 def fetch_breadth(symbols: list[str]) -> dict[str, Any] | None:
-    """盤中漲跌家數。沒有公開的現成數字，所以逐檔問全部上市股票的報價自己數，一次約 11 個連線、12 秒。"""
-    return count_breadth(fetch_quotes(symbols))
+    """盤中漲跌家數。沒有公開的現成數字，所以逐檔問全部上市股票的報價自己數，順利時 21 個連線、約 45 秒。
+
+    shortcut: 證交所忙的時候最多補問 10 分鐘，各檔的時間會差幾分鐘；要更準就得換付費的即時資料。"""
+    quotes: dict[str, Quote] = {}
+    waiting, end = [symbols[i : i + 100] for i in range(0, len(symbols), 100)], time.monotonic() + 600
+    while waiting:
+        part = waiting.pop(0)
+        try:
+            quotes |= fetch_quotes(part)
+        except OSError:  # 剛開盤時證交所很忙，常有幾批失敗：先問別批，最後再補；少一批就不能算整個股市
+            if time.monotonic() > end:
+                raise
+            waiting.append(part)
+            time.sleep(5)
+    return count_breadth(quotes)
 
 
 # ---------------------------------------------------------------- Yahoo 歷史日線

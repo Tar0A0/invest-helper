@@ -110,6 +110,23 @@ class QuoteTest(unittest.TestCase):
         self.assertEqual((got["up"], got["down"], got["flat"]), (1, 1, 1))
         self.assertIsNone(sources.count_breadth({}))
 
+    def test_breadth_retries_the_failed_part_and_never_counts_half_the_market(self):
+        symbols, asked = [f"{n}.TW" for n in range(1101, 1351)], []
+
+        def busy(times):
+            def fetch(part):
+                asked.append(part[0])
+                if part[0] == "1201.TW" and asked.count("1201.TW") <= times:
+                    raise OSError("忙")
+                return {s: sources.parse_quote(self.item | {"c": s[:4]}) for s in part}
+            return fetch
+        with patch.object(sources.time, "sleep"), patch.object(sources, "fetch_quotes", side_effect=busy(2)):
+            self.assertEqual(sources.fetch_breadth(symbols)["up"], 250)
+        self.assertEqual(asked, ["1101.TW", "1201.TW", "1301.TW", "1201.TW", "1201.TW"])
+        clock = iter(range(0, 10_000, 50))
+        with patch.object(sources.time, "sleep"), patch.object(sources.time, "monotonic", lambda: next(clock)), patch.object(sources, "fetch_quotes", side_effect=busy(10 ** 6)), self.assertRaises(OSError):
+            sources.fetch_breadth(symbols)
+
 
 class HistoryTest(unittest.TestCase):
     def test_latest_price_empty_days_and_events(self):

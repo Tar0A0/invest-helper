@@ -19,6 +19,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as Slow
+from dataclasses import replace
 from datetime import date, datetime, time as clock, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -77,6 +78,13 @@ def load_study(path: Path) -> dict[str, Any]:
         return shipped
     local["rules"]["passed"] = shipped["rules"]["passed"]  # 買賣規則只檢驗一次；每週重看同一段資料，總有一天會碰巧通過
     return local
+
+
+def newer(old: sources.Quote | None, new: sources.Quote) -> sources.Quote | None:
+    """證交所有好幾台伺服器，忙的時候會回比剛才更舊的報價（回傳 None），或漏掉最後成交價（沿用同一天的）。"""
+    if old and new.time < old.time:
+        return None
+    return replace(new, price=old.price) if old and old.day == new.day and new.price is None else new
 
 
 def error_ratio(study: dict[str, Any]) -> float:
@@ -248,7 +256,7 @@ class Service:
         new = [s for s in wanted if s not in self.quotes and self._due(f"quote {s}", 300)]
         if self.session()["state"] != "open" and not new and not self._due("quotes", 300):
             return False
-        self.quotes = self.quotes | sources.fetch_quotes(wanted)
+        self.quotes = self.quotes | {s: q for s, new in sources.fetch_quotes(wanted).items() if (q := newer(self.quotes.get(s), new))}
         self._note_closed_days()
         self._check_stops()
         before = last_settled_day(now().replace(hour=9, minute=0), self.holidays).isoformat()  # 今天以前最近的交易日
