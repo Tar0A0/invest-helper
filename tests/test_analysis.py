@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from stockmate import engine, rules, study
-from stockmate.forecast import FEATURES, HORIZONS, estimate, features, outlook, past_moves, realised, share_above, worst_drop
+from stockmate import coach, engine, rules, study
+from stockmate.forecast import FEATURES, HORIZONS, INDEX_DROPS, after_drops, confidence, estimate, features, outlook, past_moves, realised, share_above, worst_drop, worst_year
 from stockmate.market import INDEX
 from stockmate.rules import AVOID, CONDITIONS, ENTER, MIN_BARS, Series
 from stockmate.sources import History
@@ -229,6 +229,54 @@ class ForecastTest(unittest.TestCase):
         self.assertAlmostEqual(realised(s, b[2][0], 5), 0.0)
         self.assertIsNone(realised(s, b[8][0], 5))
         self.assertIsNone(realised(s, "2026-12-12", 5))
+
+    def test_confidence_guesses_only_what_the_test_supports(self):
+        s = Series(inputs("0050.TW"))
+        ups = [{"days": h, "est_pct": 1.0} for h in HORIZONS]
+        guess = lambda right, always, estimates=ups: [c["guess"] for c in confidence(s, estimates, {str(h): {"direction_pct": right, "always_up_pct": always} for h in HORIZONS})]
+        self.assertEqual(guess(66.8, 66.8), [True] * 3)
+        self.assertEqual(guess(60, 60), [True] * 3)
+        self.assertEqual(guess(59.9, 50), [False] * 3)
+        self.assertEqual(guess(65, 66), [False] * 3)  # 輸給每次都猜漲
+        self.assertEqual(guess(70, 70, [e | {"est_pct": -1.0} for e in ups]), [False] * 3)
+        self.assertEqual(confidence(s, [], {}), [])
+
+    def test_worst_year(self):
+        price, b = 100.0, []
+        for d in weekdays(700):
+            price *= 0.99 if d < "2026" and d >= "2025" else 1.01
+            b.append((d, price, price, price, price, 1))
+        self.assertEqual(worst_year(Series(inputs(b=b)), 5), ("2025", 1))  # 年底最後 3 天的結果落在隔年的上漲
+        self.assertIsNone(worst_year(Series(inputs(b=b[:100])), 5))
+
+    def test_after_drops_counts_each_fall_once_and_waits_for_the_result(self):
+        price = [100.0] * 300 + [89.0] * 5 + [79.0] * 50 + [120.0] * 315 + [100.0] * 30
+        series = lambda p: Series(inputs("0050.TW", b=[(d, v, v, v, v, 1) for d, v in zip(weekdays(700), p)]))
+        got = after_drops(series(price))
+        for h in ("60", "250"):
+            self.assertEqual(got["drops"]["10"][h], {"times": 1, "up": 1, "median_pct": 34.8, "worst_pct": 34.8, "deeper_pct": -11.2})  # 隔天用 89 元買，中間跌到 79
+            self.assertEqual(got["drops"]["20"][h], {"times": 1, "up": 1, "median_pct": 51.9, "worst_pct": 51.9, "deeper_pct": 0.0})
+        self.assertEqual(got["now_pct"], -16.7)  # 最後這次還沒到期，不算進次數
+        every = [price[i + 250] / price[i] - 1 for i in range(450)]
+        self.assertEqual(got["any"]["250"]["up_pct"], round(sum(r > 0 for r in every) / 450 * 100))
+        later = after_drops(series(price[:670] + [300.0] * 30))
+        self.assertEqual(later["drops"], got["drops"])  # 後來怎麼走，不改變已經算出的結果
+
+    def test_after_drops_without_any_fall(self):
+        rising = [(d, *[100.0 + i] * 4, 1) for i, d in enumerate(weekdays(400))]
+        for b in ([], rising[:1], rising[:40], rising):
+            got = after_drops(Series(inputs("0050.TW", b=b)))
+            self.assertEqual([x["times"] for d in got["drops"].values() for x in d.values()], [0] * 4)
+            text = json.dumps([got, coach.drops_text({"etf": got, "index": INDEX_DROPS})], ensure_ascii=False, allow_nan=False)
+            self.assertNotIn("None", text)
+            self.assertEqual(len(coach.against([], [], {"etf": got, "index": INDEX_DROPS})), 1)
+
+    def test_against_matches_how_far_it_fell(self):
+        said = lambda now: "".join(coach.against([], [], {"etf": {"now_pct": now}, "index": INDEX_DROPS}))
+        self.assertNotIn("最高點", said(-9.9))
+        self.assertIn("跌 10% 後買進、放一年，18 次有 9 次沒有漲，最差的一次又跌 49%", said(-10.0))
+        self.assertIn("低 21.5%", said(-21.5))
+        self.assertIn("跌 20% 後買進、放一年，11 次有 5 次沒有漲，最差的一次又跌 43%", said(-21.5))
 
     def test_range_leaves_the_asked_share_outside(self):
         m = model()["5"] | {"intercept": 0.0, "coef": [0.0] * len(FEATURES), "resid": [(q - 50) / 10 for q in range(101)]}

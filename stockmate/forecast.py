@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from bisect import bisect_left
 
 from stockmate.market import INDEX, is_etf
@@ -14,7 +15,15 @@ from stockmate.rules import Series
 
 HORIZONS = (5, 20, 60)
 MISS = 0.2  # 目標：8 成落在範圍裡
+SURE = 60  # 把握程度：測試時 100 次至少要對幾次才猜方向
 MIN_DAYS = 60  # 上市太短，連平常的震盪幅度都估不準
+# 加權指數 1997-07-02 到 2026-12-30 的 after_drops，用 Yahoo 的 ^TWII 算，不含股利。股伴只存 10 年股價，看不到 2000 和 2008 年，所以寫成固定數字
+INDEX_DROPS = {
+    "from": "1997",
+    "drops": {"10": {"60": {"times": 20, "up": 12, "median_pct": 1.5, "worst_pct": -11.6, "deeper_pct": -22.5}, "250": {"times": 18, "up": 9, "median_pct": -0.1, "worst_pct": -49.0, "deeper_pct": -50.0}},
+              "20": {"60": {"times": 11, "up": 5, "median_pct": -0.4, "worst_pct": -18.3, "deeper_pct": -20.0}, "250": {"times": 11, "up": 6, "median_pct": 5.9, "worst_pct": -43.0, "deeper_pct": -47.6}}},
+    "any": {"60": {"up_pct": 61, "median_pct": 2.4}, "250": {"up_pct": 67, "median_pct": 8.9}},
+}
 FEATURES = [  # 看結果以前就寫定
     ("ret5", "走勢"), ("ret20", "走勢"), ("ret60", "走勢"), ("ret250", "走勢"), ("gap120", "走勢"),
     ("wild", "震盪"), ("foreign", "法人"), ("trust", "法人"), ("margin", "融資"),
@@ -107,6 +116,59 @@ def estimate(s: Series, model: dict, i: int | None = None) -> list[dict]:
             "reasons": [{"label": texts[g], "pct": round(effects[g] * sigma * 100, 1)} for g in top if abs(effects[g] * sigma) >= 0.0005],
             "trusted": bool(m.get("passed")),
         })
+    return out
+
+
+def worst_year(s: Series, h: int) -> tuple[str, int] | None:
+    """每天都猜漲時，哪一年對得最少（年, 100 次對幾次）。只看至少 200 個交易日已經知道結果的年份。"""
+    years: dict[str, list[bool]] = {}
+    for i in range(len(s.days) - h):
+        years.setdefault(s.days[i][:4], []).append(s.total[i + h] > s.total[i])
+    return min(((year, round(sum(up) / len(up) * 100)) for year, up in years.items() if len(up) >= 200), key=lambda x: x[1], default=None)
+
+
+def confidence(s: Series, estimates: list[dict], tests: dict[str, dict]) -> list[dict]:
+    """把握程度，只給 0050 用。看的是每個期間測試時的成績，不是今天算出來的上漲機會：
+
+    2019 年以後的 0050 只用股價重算過，一個月的上漲機會估得越高反而越不準（60 到 65% 時真的漲 68%，65 到 70% 時只有 42%）。
+    猜漲的條件：測試時至少對 SURE 次、不輸給每次都猜漲、這次的估計也是漲。測試裡一個月和三個月從來沒有猜過跌，所以不猜跌。
+    """
+    out = []
+    for e in estimates:
+        t = tests[str(e["days"])]
+        worst = worst_year(s, e["days"])
+        out.append({"days": e["days"], "guess": t["direction_pct"] >= max(SURE, t["always_up_pct"]) and e["est_pct"] > 0,
+                    "right_pct": t["direction_pct"], "always_up_pct": t["always_up_pct"], "worst": worst and {"year": worst[0], "pct": worst[1]}})
+    return out
+
+
+def after_drops(s: Series) -> dict:
+    """比最近一年（250 個交易日）的最高點跌 10%、20% 以後，隔天收盤買進，60 和 250 個交易日後怎麼了。
+
+    同一次大跌只算一次，創一年新高以後才重新算；還沒到期的不算。any 是任何一天買的結果，沒有它就看不出跌了再買有沒有比較好。
+    """
+    t, n = s.total, len(s.total)
+    tops = [max(t[max(0, i - 249):i + 1]) for i in range(n)]
+    out: dict = {"now_pct": round((t[-1] / tops[-1] - 1) * 100, 1) if n else None, "from": s.days[0][:4] if n else None, "drops": {}, "any": {}}
+    middle = lambda v: round(statistics.median(v), 1) if v else None
+    for h in (60, 250):
+        every = [(t[i + h] / t[i] - 1) * 100 for i in range(n - h)]
+        out["any"][str(h)] = {"up_pct": round(sum(r > 0 for r in every) / len(every) * 100) if every else None, "median_pct": middle(every)}
+    for drop in (10, 20):
+        ready, found = True, []
+        for i in range(n):
+            if t[i] >= tops[i]:
+                ready = True
+            elif ready and t[i] <= tops[i] * (1 - drop / 100):
+                ready = False
+                found.append(i + 1)
+        out["drops"][str(drop)] = {}
+        for h in (60, 250):
+            done = [i for i in found if i + h < n]
+            gains = [(t[i + h] / t[i] - 1) * 100 for i in done]
+            out["drops"][str(drop)][str(h)] = {
+                "times": len(done), "up": sum(r > 0 for r in gains), "median_pct": middle(gains), "worst_pct": round(min(gains), 1) if gains else None,
+                "deeper_pct": round(min((min(t[i:i + h + 1]) / t[i] - 1) * 100 for i in done), 1) if done else None}  # 買進以後，中間最多再跌多少
     return out
 
 

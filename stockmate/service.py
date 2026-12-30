@@ -24,9 +24,9 @@ from datetime import date, datetime, time as clock, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from stockmate import coach, engine, llm, sources
+from stockmate import answers, coach, engine, llm, sources
 from stockmate.coach import when
-from stockmate.forecast import FEATURES, HORIZONS, estimate, past_moves, realised
+from stockmate.forecast import FEATURES, HORIZONS, INDEX_DROPS, after_drops, confidence, estimate, past_moves, realised
 from stockmate.market import INDEX, SYMBOL, TAIPEI, is_etf, is_trading_day, last_settled_day, next_trading_day, round_down_to_tick, session
 from stockmate.notify import notify
 from stockmate.plan import QUESTIONS, make_plan
@@ -251,12 +251,25 @@ class Service:
     def _held(self) -> list[str]:
         return [r["symbol"] for r in self.store.rows("SELECT symbol FROM holdings")]
 
+    def _merge(self, fetched: dict[str, sources.Quote]) -> None:
+        """報價要先抓完再合併：抓的時候別的執行緒可能也更新了，不能用抓之前的舊內容蓋掉。"""
+        self.quotes = self.quotes | {s: q for s, new in fetched.items() if (q := newer(self.quotes.get(s), new))}
+
+    def _old_quote(self, symbol: str) -> bool:
+        """要不要重抓：沒有報價、開盤中超過一分鐘，或收盤後還停在收盤前的價錢。"""
+        if not (q := self.quotes.get(symbol)):
+            return True
+        moment, at = now(), datetime.fromisoformat(q.time)
+        close = moment.replace(hour=13, minute=30, second=0, microsecond=0)
+        old = moment - at > timedelta(minutes=1) if self.session()["state"] == "open" else is_trading_day(moment.date(), self.holidays) and at < close <= moment
+        return old and self._due(f"again {symbol}", 60)
+
     def _update_quotes(self) -> bool | None:
         wanted = list(dict.fromkeys([*self.own(), "2330.TW", *self.viewed]))
         new = [s for s in wanted if s not in self.quotes and self._due(f"quote {s}", 300)]
         if self.session()["state"] != "open" and not new and not self._due("quotes", 300):
             return False
-        self.quotes = self.quotes | {s: q for s, new in sources.fetch_quotes(wanted).items() if (q := newer(self.quotes.get(s), new))}
+        self._merge(sources.fetch_quotes(wanted))
         self._note_closed_days()
         self._check_stops()
         before = last_settled_day(now().replace(hour=9, minute=0), self.holidays).isoformat()  # 今天以前最近的交易日
@@ -937,7 +950,7 @@ class Service:
         if check_symbol(symbol) == INDEX:
             raise ValueError("指數不能直接買，想買整個市場可以練習買 0050。")
         if symbol not in self.quotes:
-            self.quotes = self.quotes | sources.fetch_quotes([symbol])
+            self._merge(sources.fetch_quotes([symbol]))
         self._sync(symbol, self.settled(), 10)  # 成交和講評都要用到日線
         moment = now()
         is_open = is_trading_day(moment.date(), self.holidays) and moment.time() < clock(13, 30)  # 遇到臨時休市，單會自己留到下一個交易日
@@ -1174,10 +1187,8 @@ class Service:
             text += f"它照你的計畫，最多把 {plan['stock_pct']}% 放進股市。"
         return {"day": day, "actions": actions, "next": text}
 
-    def stock(self, symbol: Any) -> dict[str, Any]:
-        day, kind = self.settled(), kind_of(check_symbol(symbol))
-        known = symbol in self.names or bool(self._last_bar(symbol))
-        loading = self._loader.submit(self._load_fundamentals, symbol) if kind == "stock" and known else None
+    def _open_symbol(self, symbol: str, day: str) -> None:
+        """使用者要看一檔股票：補齊大盤和這一檔的日線，之後也跟著更新報價。"""
         try:
             self._sync(INDEX, day, 10)
         except (OSError, ValueError, RuntimeError) as e:
@@ -1185,11 +1196,28 @@ class Service:
         self._sync(symbol, day, 10)
         if symbol not in self.viewed:
             self.viewed.append(symbol)
-        if symbol not in self.quotes:
+        if self._old_quote(symbol):
             try:
-                self.quotes = self.quotes | sources.fetch_quotes([symbol])
+                self._merge(sources.fetch_quotes([symbol]))
             except (OSError, ValueError, RuntimeError) as e:
                 log.warning("%s 的報價抓不到：%s", symbol, e)  # 沒有即時價仍可分析
+
+    def ready(self, symbol: str) -> Series:
+        """問股伴用：只要股價，不等營收和獲利。"""
+        self._open_symbol(symbol, self.settled())
+        return self.series(symbol)
+
+    check = staticmethod(check_symbol)
+
+    def quick(self, body: dict[str, Any]) -> dict[str, Any]:
+        """不用 AI 的問答，見 answers.py。"""
+        return answers.reply(self, body)
+
+    def stock(self, symbol: Any) -> dict[str, Any]:
+        day, kind = self.settled(), kind_of(check_symbol(symbol))
+        known = symbol in self.names or bool(self._last_bar(symbol))
+        loading = self._loader.submit(self._load_fundamentals, symbol) if kind == "stock" and known else None
+        self._open_symbol(symbol, day)
         if kind == "stock" and loading is None:
             loading = self._loader.submit(self._load_fundamentals, symbol)
         if loading:
@@ -1208,9 +1236,12 @@ class Service:
         facts = {"symbol": symbol, "name": self.name_of(symbol), "kind": kind, "industry": company.get("industry"), "close": s.close[i], "turnover": r["turnover"], "past": r["past"], "forecast": r["forecast"],
                  "verdict": r["verdict"], "checks": r["checks"], "plan": plan, "warning": warning, "exdate": exdates[0] if exdates else None, "held": held, "learning_only": learning,
                  "first": s.days[0], **self._company_numbers(symbol, inputs, s)}
+        sure = confidence(s, r["forecast"], self.accuracy(kind)) if symbol == engine.ETF else None
+        drops = {"etf": after_drops(s), "index": INDEX_DROPS} if symbol == engine.ETF else None
         out = {"symbol": symbol, "name": facts["name"], "as_of": s.days[i], "market": company.get("market") or ("TWO" if symbol.endswith("TWO") else "TW"), "industry": facts["industry"], "kind": kind,
                "warning": warning and {k: warning[k] for k in ("kind", "start", "end", "text")}, "exdate": facts["exdate"], "held": held, "watched": any(w["symbol"] == symbol for w in self.watchlist()),
                "steps": coach.steps(facts), "accuracy": self.accuracy(kind), "record": self.record(symbol), "learning_only": learning,
+               "confidence": sure, "drops": drops, "against": coach.against(r["forecast"], sure, drops) if drops else None,
                "bars": [[*b, *(None if m[k] is None else round(m[k], 2) for m in (s.ma20, s.ma60))] for k, b in enumerate(s.bars) if k > i - 250]}
         return out | {k: r[k] for k in ("past", "forecast", "verdict", "checks", "stop", "stop_pct", "max_position_pct")} | {"suggest": self._suggest(symbol, r, plan, learning) if r["verdict"] == ENTER and not warning else None}
 

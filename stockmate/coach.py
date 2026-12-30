@@ -320,25 +320,28 @@ def _move(d: dict) -> dict:
 
 
 def _decide(d: dict) -> dict:
+    """結論第一句一定以「適合買」「現在不適合買」或「不適合」開頭，原因放後面。看股票第 5 步、問股伴和 AI 都用這一句。"""
     plan, title, facts = d["plan"], "能不能買、買多少、何時賣", []
     if d["kind"] == "index":
-        return step("decide", title, "指數不能直接買，想買整個市場就看 0050", [fact("可以怎麼做", "每個月買 0050 或 006208", "選一檔就好。")], "0050 裡是台灣最大的 50 家公司，漲跌和指數很接近。")
+        return step("decide", title, "不適合買：指數不能直接買，想買整個市場就看 0050", [fact("可以怎麼做", "每個月買 0050 或 006208", "選一檔就好。")], "0050 裡是台灣最大的 50 家公司，漲跌和指數很接近。")
     if d["exdate"]:
         x = d["exdate"]
         facts.append(fact("快要除權息了", when(x["day"]), "那天股價會先扣掉要發的股利或股票，看起來像下跌，不是賠錢。" + (f"每股發 {money(x['cash'])} 元現金。" if x["cash"] else "")))
+    if d["warning"]:
+        return step("decide", title, "不適合買：交易所正在警告這一檔", facts, "它最近的買賣不太正常，或是買賣受到限制。新手等警告結束，看清楚原因再說。")
     if d["kind"] == "etf":
         kind = etf_kind(d["symbol"])
         if risky := ETF_RISK.get(kind):
-            return step("decide", title, "新手不要買這種 ETF", facts, risky + "想買 ETF，先從 0050 或 006208 開始。")
+            return step("decide", title, "不適合買：新手不要買這種 ETF", facts, risky + "想買 ETF，先從 0050 或 006208 開始。")
         if kind != "broad":
-            return step("decide", title, "先不要急著買，弄清楚裡面買什麼再說", facts + [fact("新手可以先看", "0050 或 006208", "它們一次買進台灣最大的 50 家公司，內容最單純。")],
+            return step("decide", title, "現在不適合買：先弄清楚裡面買什麼再說", facts + [fact("新手可以先看", "0050 或 006208", "它們一次買進台灣最大的 50 家公司，內容最單純。")],
                         "股伴的計畫只用 0050 和 006208。其他 ETF 的規則和風險都不一樣，沒有替你檢驗過。")
         if plan is None:
-            return step("decide", title, "先回答 5 個問題，才知道你適合買多少", facts + [fact("現在可以做的", "用假錢買 1 股", "先看懂怎麼下單、要付多少費用。")], "要不要用真錢買、每個月買多少，要看你有多少存款、多久用不到。到「我的計畫」回答就會算好。")
+            return step("decide", title, "適合買，但要每個月固定買，不要一次全押", facts + [fact("現在可以做的", "用假錢買 1 股", "先看懂怎麼下單、要付多少費用。")], "下面有一項符合，就不適合買：沒有 6 個月的生活費、這筆錢 3 年內要用、跌三成會急著賣。每個月買多少，到「我的計畫」回答 5 個問題就會算好。")
         if not plan["ready"]:
-            return step("decide", title, "照你的計畫，先存錢，用假錢練習就好", facts + [fact("現在可以做的", "用假錢買", "計畫準備好以前，不用真錢買。")], "先把生活費存夠，或等這筆錢三年內用不到了，再回來重新算一次計畫。")
+            return step("decide", title, "現在不適合買：照你的計畫，先存錢，用假錢練習就好", facts + [fact("現在可以做的", "用假錢買", "計畫準備好以前，不用真錢買。")], "先把生活費存夠，或等這筆錢三年內用不到了，再回來重新算一次計畫。")
         amount = f"每月 {plan['monthly_etf']:,} 元" if plan["monthly_etf"] else f"總共 {plan['lump_etf']:,} 元，照計畫分批"
-        return step("decide", title, "可以照你的計畫，每個月固定買", facts + [
+        return step("decide", title, "適合買：照你的計畫，每個月固定買，不要一次全押", facts + [
             fact("買多少", amount, "0050 和 006208 選一檔就好，不用管今天漲還是跌。", "good"),
             fact("什麼時候賣", "要用錢，或計畫變了", "不用設停損價。跌的時候照計畫繼續買，所以每月金額要選一個跌了也付得起的數字。")],
             f"它一樣會大跌，過去最多跌掉 {plan['worst_case']['pct']:g}%。照計畫放進去的錢，跌的時候才撐得住。")
@@ -348,19 +351,43 @@ def _decide(d: dict) -> dict:
         facts.append(fact("你用真錢買的", f"一股 {money(h['price'])} 元", h["rights"] or (f"跌到 {money(h['stop'])} 元就照計畫賣，還沒跌到就先不用動。" if h["stop"] else "")))
     if plan and plan["ready"] and plan["single_stock_max"]:
         facts.append(fact("照你的計畫", f"一家公司最多 {plan['single_stock_max']:,} 元", "這是你準備放在股市的錢的一成。和「最多放多少錢」比，照比較少的那個。先買 ETF，最後才考慮單一公司的股票。"))
-    if d["warning"]:
-        return step("decide", title, "先不要買，交易所正在警告這檔股票", facts, "它最近的買賣不太正常，或是買賣受到限制。新手等警告結束，看清楚原因再說。")
     if d["verdict"] is None:
-        return step("decide", title, "上市太短，股伴還不能判斷", facts, "至少要有 140 個交易日的股價，才看得出長期的走勢。新手先看別檔。")
+        return step("decide", title, "現在不適合買：上市太短，股伴還不能判斷", facts, "至少要有 140 個交易日的股價，才看得出長期的走勢。新手先看別檔。")
     if d["verdict"] == AVOID:
         thin = any(c["key"] == "liquid" and not c["ok"] for c in d["checks"])
-        return step("decide", title, "先不要買，" + ("買賣的人太少" if thin else "半年來的走勢往下"), facts,
+        return step("decide", title, "現在不適合買：" + ("買賣的人太少" if thin else "半年來的走勢往下"), facts,
                     "想急著賣時，可能沒有人接手。" if thin else "下跌的股票看起來便宜，常常會更便宜。等走勢轉好再看。")
     if d["verdict"] == WAIT:
-        return step("decide", title, f"先等等，還有 {len(missing)} 個條件沒達到", facts, f"還沒達到的是：{'、'.join(missing)}。每一個都達到，才算可以考慮。不買也是一種決定。")
+        return step("decide", title, f"現在不適合買：還有 {len(missing)} 個條件沒達到", facts, f"還沒達到的是：{'、'.join(missing)}。每一個都達到，才算可以考慮。不買也是一種決定。")
     if d["learning_only"]:
-        return step("decide", title, "條件都達到了，但只適合用假錢練習", facts, "用過去 10 年的資料檢驗，照這些條件買單一公司，沒有贏過只買 0050。所以拿它來學怎麼看股票，不建議用真錢照著買。")
-    return step("decide", title, "條件都達到了，可以考慮，金額照計畫", facts, "條件達到不代表一定會漲。買之前先寫下：為什麼買、最多花多少錢、跌到多少就賣。")
+        return step("decide", title, "不適合用真錢買：條件都達到了，但只適合用假錢練習", facts, "用過去 10 年的資料檢驗，照這些條件買單一公司，沒有贏過只買 0050。所以拿它來學怎麼看股票，不建議用真錢照著買。")
+    return step("decide", title, "適合買：條件都達到了，金額照計畫", facts, "條件達到不代表一定會漲。買之前先寫下：為什麼買、最多花多少錢、跌到多少就賣。")
+
+
+def against(forecast: list[dict], confidence: list[dict], drops: dict) -> list[str]:
+    """0050 為什麼可能不漲：估計多半是漲，所以反面的事實要放在旁邊。每一句都照數字寫，不給 AI 自由發揮。"""
+    out, month = [], next((c for c in confidence if c["days"] == 20), None)
+    if month and (worst := month["worst"]):
+        out.append(f"每次都猜一個月後會漲，在最差的 {worst['year']} 年，100 次只對 {worst['pct']} 次。")
+    now, index = drops["etf"]["now_pct"], drops["index"]
+    if now is not None and now <= -10:
+        depth = "20" if now <= -20 else "10"
+        d = index["drops"][depth]["250"]
+        out.append(f"現在比最近一年的最高點低 {-now:g}%，但跌很多不代表跌完了。大盤從 {index['from']} 年到現在，跌 {depth}% 後買進、放一年，{d['times']} 次有 {d['times'] - d['up']} 次沒有漲，最差的一次又跌 {-d['worst_pct']:g}%。")
+    if e := next((e for e in forecast if e["days"] == 20), None):
+        out.append(f"一個月後就算{rise(e['low_pct'], 0)}，也還在這次估計的範圍裡，而且可能跌更多。")
+    out.append("台積電一家就占 0050 的一半以上，它大跌時，0050 也會跟著跌。")
+    return out
+
+
+def drops_text(drops: dict) -> str:
+    """跌很多以後買有沒有比較好，給 AI 回答用；0050 和大盤一定一起說，只說 0050 會太樂觀。"""
+    def told(name: str, d: dict) -> str:
+        x, usual = d["drops"]["20"]["250"], d["any"]["250"]
+        if not x["times"]:
+            return f"{name}還沒有跌 20% 後又過了一年的紀錄"
+        return f"{name}從 {d['from']} 年起，比最近一年最高點跌 20% 後買進、放一年，{x['times']} 次漲 {x['up']} 次，最差的一次{rise(x['worst_pct'], 0)}；任何一天買，100 次漲 {usual['up_pct']} 次"
+    return f"跌很多以後買有沒有比較好：次數太少，看不出來，不能只因為跌多了就買或加碼，能不能買還是照「結論」。{told('0050 ', drops['etf'])}。{told('整個股市', drops['index'])}"
 
 
 LABELS = {ENTER: "條件都達到了", WAIT: "先等等", AVOID: "先不要買"}
