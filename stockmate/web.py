@@ -54,6 +54,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
         "/api/unwatch": lambda b: service.unwatch(b.get("symbol")),
         "/api/buy": lambda b: service.buy(b.get("symbol"), b.get("price")),
         "/api/sold": lambda b: service.sold(b.get("symbol")),
+        "/api/quick": lambda b: service.quick(b),
     }
 
     class Handler(BaseHTTPRequestHandler):

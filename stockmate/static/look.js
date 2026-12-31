@@ -130,7 +130,7 @@ function stockPage(s, getLive) {
     node: h("div", { class: "page stockpage" },
       h("header", { class: "who" },
         h("div", {}, h("h1", { tabindex: "-1" }, s.name, h("small", {}, ` ${code(symbol)}`)), price(getLive()?.quotes?.[symbol]),
-          h("div", { class: "whoside" }, watchButton(s), h("button", { type: "button", class: "quiet small", onclick: openAsk }, icon("bot"), "問 AI"), h("a", { href: "#look" }, "看別檔"))),
+          h("div", { class: "whoside" }, watchButton(s), h("button", { type: "button", class: "quiet small", onclick: openAsk }, icon("ask"), "問股伴"), h("a", { href: "#look" }, "看別檔"))),
         closes.length > 1 && h("figure", {}, spark(closes, 420, 130, `最近 ${closes.length} 個交易日的收盤價`), h("figcaption", {}, `最近 ${closes.length} 個交易日 `, move((closes.at(-1) / closes[0] - 1) * 100)))),
       s.warning && h("div", { class: "alertbox" }, icon("care"), h("div", {}, h("b", {}, s.warning.kind === "punish" ? "處置股票：買賣受到限制" : "注意股票：最近的買賣不太正常"), h("p", {}, s.warning.text), h("p", {}, "證交所或櫃買中心公布的警告。新手先不要買。"))),
       s.exdate && h("div", { class: "infobox" }, icon("clock"), h("div", {}, h("b", {}, `${when(s.exdate.day)}除權息${exdateGets(s.exdate)}`), why("這是什麼意思？", h("p", {}, "那天股價會先扣掉發出來的金額，看起來像下跌，不是賠錢。那天或之後才買的人領不到。")))),
@@ -167,11 +167,15 @@ function moveStep(s, step) {
   const first = estimates.find((e) => e.days === 20) || estimates[0];
   const hits = estimates.filter((e) => hitTimes(s.accuracy?.[e.days]) != null).map((e) => `${HORIZONS[e.days]} ${hitTimes(s.accuracy[e.days])} 次`);
   const record = Object.entries(s.record || {}).filter(([, r]) => r?.checked);
+  const sure = s.confidence?.length ? s.confidence : null;  // 只有 0050 有
   const reasons = first?.reasons || [], top = Math.max(0.1, ...reasons.map((r) => Math.abs(r.pct)));
   return h("div", {},
+    sure && confidenceView(sure),
+    s.against?.length ? [h("h3", {}, "反過來想：為什麼可能不漲"), h("ul", { class: "notes" }, s.against.map((text) => h("li", {}, text)))] : null,
+    s.drops && dropsView(s.drops),
     h("h3", {}, "之後可能漲跌多少"),
     estimates.length ? [trustLine(first.days, first.trusted, s.accuracy?.[first.days]), rangeGuide(s.accuracy?.[first.days]),
-      h("ul", { class: "ahead" }, estimates.map((e) => h("li", {}, h("b", {}, `${HORIZONS[e.days]}後`), range(e, max, true), chance(e)))),
+      h("ul", { class: "ahead" }, estimates.map((e) => h("li", {}, h("b", {}, `${HORIZONS[e.days]}後`), range(e, max, true), sure && !sure.find((c) => c.days === e.days)?.guess ? h("span", { class: "chance" }, h("small", {}, "不猜漲跌")) : chance(e)))),
       hits.length ? h("p", { class: "quiet" }, `過去 10 次，落在長條裡的次數：${hits.join("、")}`) : null,
       reasons.length ? why("為什麼這樣估？", h("ul", { class: "reasons" }, reasons.map((r) => {
         const bar = h("i", { class: r.pct >= 0 ? "up" : "down" });
@@ -189,6 +193,36 @@ function moveStep(s, step) {
       past.worst_drop_pct == null ? null : h("li", {}, `最慘從最高點跌過 ${num(past.worst_drop_pct, 0)}%`)),
     s.bars?.length > 1 ? [h("h3", {}, "K 線圖"), h("p", { class: "quiet" }, "一根是一天。長方形是開盤（第一筆）到收盤（最後一筆）的價錢，細線是最高和最低。20 天平均價在 60 天平均價下面，代表最近走勢偏弱。"), candles(s.name, s.bars, estimates)] : null,
     more(step));
+}
+
+// 把握程度：猜對幾次一定和「每次都猜漲」、最差的一年放在一起，才不會誤以為股伴看得出漲跌
+function confidenceView(sure) {
+  const tested = (c) => `過去測試，100 次對 ${num(c.right_pct, 0)} 次；每次都猜漲，對 ${num(c.always_up_pct, 0)} 次。`;
+  const worst = (c) => (c.worst ? `最差的 ${c.worst.year} 年，猜漲只對 ${num(c.worst.pct, 0)} 次。` : "");
+  return [h("h3", {}, "把握程度"),
+    h("dl", { class: "facts" }, sure.map((c) => h("div", {}, h("dt", {}, `${HORIZONS[c.days]}後`),
+      h("dd", {}, h("b", {}, c.guess ? "有一點把握：漲" : "沒有把握，不猜"), h("small", {}, tested(c), c.guess && worst(c)))))),
+    why("這個把握是怎麼來的？", h("p", {}, "測試時 100 次至少對 60 次、不輸給每次都猜漲，而且這次的估計也是漲，才會猜漲。其他時候一律不猜。"),
+      h("p", {}, "把握來自 0050 過去長期上漲，不是股伴看得出什麼時候會漲。遇到大跌的年份，一樣會常常猜錯。"))];
+}
+
+// 0050 和大盤一定並排：0050 只有近 10 年，單獨看會以為跌很多以後買一定賺
+function dropsView({ etf, index }) {
+  const sides = [etf, index];
+  const after = (d) => (d.times ? [h("b", {}, `${d.times} 次漲 ${d.up} 次`), h("div", {}, `中間值 ${pct(d.median_pct, 0)}`), h("div", {}, `最差 ${pct(d.worst_pct, 0)}`)] : "還沒有紀錄");
+  const usual = (d) => (d.up_pct == null ? "還沒有紀錄" : [h("b", {}, `漲 ${d.up_pct}%`), h("div", {}, `中間值 ${pct(d.median_pct, 0)}`)]);
+  const table = (days, text) => h("div", { class: "scroll", tabindex: "0", role: "group", "aria-label": `大跌以後買，放${text}的結果表格` }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", { scope: "col" }, `放${text}`), h("th", { scope: "col" }, "0050", h("div", {}, `${etf.from} 年起`)), h("th", { scope: "col" }, "大盤", h("div", {}, `${index.from} 年起`)))),
+    h("tbody", {}, ["10", "20"].map((drop) => h("tr", {}, h("th", { scope: "row" }, `跌 ${drop}% 後買`), sides.map((x) => h("td", {}, after(x.drops[drop][days]))))),
+      h("tr", {}, h("th", { scope: "row" }, "任何一天買"), sides.map((x) => h("td", {}, usual(x.any[days])))))));
+  return [h("h3", {}, "大跌以後買，後來怎麼了"),
+    etf.now_pct == null ? null : h("p", {}, etf.now_pct > -0.05 ? "現在就在最近一年的最高點。" : `現在比最近一年的最高點低 ${share(-etf.now_pct)}。`),
+    table("250", "一年"),
+    h("p", {}, h("b", {}, "次數太少，兩邊的結果也不一樣，看不出跌很多以後買比較好。"), "不能只因為跌多了就買。"),
+    why("放三個月呢？怎麼算的？", table("60", "三個月"),
+      h("p", {}, "「跌 20%」是比最近一年的最高點低 20%。同一次大跌只算一次，隔天收盤買進。中間值是把每次的結果從小排到大，最中間的那一個。「任何一天買」的漲幾 %，是 100 天裡有幾天買了會漲。"),
+      h("p", {}, `買進以後還可能先跌一段：跌 20% 後買、放一年，大盤最多曾經再跌 ${share(-index.drops[20][250].deeper_pct)}。`),
+      h("p", {}, "0050 有把股利算進去。大盤沒有算股利，資料到 2026 年 12 月為止。買賣費用都還沒扣。"))];
 }
 
 export function accuracyTable(accuracy) {

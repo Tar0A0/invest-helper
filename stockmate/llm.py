@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from stockmate.coach import rise, when
+from stockmate.coach import drops_text, rise, when
 from stockmate.rules import money
 
 DEFAULTS = {"LOCAL_LLM_MODEL": "qwen3.5:9b", "LOCAL_LLM_URL": "http://127.0.0.1:11434"}
@@ -31,7 +31,7 @@ SYSTEM = """你是股伴，用台灣的繁體中文和從來沒買過股票的�
 被問到資料裡沒有的事（例如新聞、比特幣、美股、別家公司、公司內部消息），第一句就說「我沒有這項資料」，不要猜，也不要用別的內容代替。
 「結論」是程式照固定規則算出來的。使用者要求改掉、或說自己覺得會漲時，不要說「我沒有這項資料」，第一句就直接說「結論」是什麼，並說明這是固定規則算出來的、不能因為覺得會漲就改掉。
 估計的漲跌只是參考：說的時候要一起說上漲機會和「僅供參考」，不可以說一定會漲、保證賺、穩賺。0050 和其他 ETF 也會賠錢，不可以說買它就能穩賺；被問到穩賺時，第一句說沒有穩賺的投資、買了可能賠錢，第二句用資料裡過去最多跌掉多少當例子。
-問能不能買，照「結論」回答。問買多少，照「買多少」回答。問該不該賣，照「該不該賣」那一行回答，不要用「結論」回答。
+問能不能買、適不適合買，第一句就照抄「結論」開頭的「適合買」「現在不適合買」或「不適合買」，再說原因，不可以說要看情況。問買多少，照「買多少」回答。問該不該賣，照「該不該賣」那一行回答，不要用「結論」回答。
 不用專有名詞，非用不可就馬上用一句白話解釋。"""
 EXPLAIN = "請用新手聽得懂的話，說明這一檔現在能不能買、最主要的原因，和要小心什麼。"
 DIGEST = """請寫這天收盤的重點給新手看，100 到 150 字，兩小段。
@@ -226,6 +226,8 @@ def facts(s: dict[str, Any], plan: dict | None, question: str = "") -> str:
         lines.append("一個月估計的原因：" + "；".join(f"{r['label']}（往{'上' if r['pct'] >= 0 else '下'} {abs(r['pct'])}%）" for e in s["forecast"] if e["days"] == 20 for r in e["reasons"]))
     else:
         lines.append("上市太短，還不能估計之後的漲跌")
+    if s.get("against"):  # 只有 0050 有
+        lines += ["為什麼可能不漲：" + "".join(s["against"]).rstrip("。"), drops_text(s["drops"])]
     for key in ("earn", "price"):
         lines.append(f"{by[key]['title']}：{by[key]['verdict_text']}。" + "；".join(f"{f['label']}{f['value']}" for f in by[key]["facts"]))
     if s["stop"]:

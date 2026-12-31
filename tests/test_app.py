@@ -948,7 +948,7 @@ class CoachTest(AppCase):
         self.service.store.save_rows("revenue", [("2330.TW", f"{y}-{m:02}", 100 + 10 * (y - 2024)) for y in (2024, 2025, 2026) for m in range(1, 12)])
         self.service.store.save_rows("earnings", [("2330.TW", f"{y}-{d}", 5.0) for y in (2025, 2026) for d in ("03-31", "06-30", "09-30")])
         self.service.store.save_rows("companies", [("00631L.TW", "元大台灣50正2", "ETF", "TW")])
-        for symbol, words in (("2330.TW", "先用假錢|先不要|先等等|假錢練習"), ("0050.TW", "先回答 5 個問題"), (INDEX, "不能直接買")):
+        for symbol, words in (("2330.TW", "^(現在不適合買|不適合用真錢買)："), ("0050.TW", "^適合買，但要每個月固定買"), (INDEX, "^不適合買：")):
             r = self.service.stock(symbol)
             self.assertEqual([x["key"] for x in r["steps"]], ["what", "earn", "price", "move", "decide"])
             self.assertRegex(r["steps"][-1]["verdict_text"], words)
@@ -1110,6 +1110,16 @@ class LLMTest(AppCase):
         for e in self.service.stock("0050.TW")["forecast"]:  # 落在範圍裡的比例要用 ETF 自己測出來的
             self.assertIn(f"100 次約 {self.service.study['forecast_test'][str(e['days'])]['etf']['hit_pct']:.0f} 次", self.service.ask_source("會漲嗎", "0050.TW"))
         self.assertEqual("僅供參考" in source, not all(e["trusted"] for e in stock["forecast"]))
+        self.assertEqual([stock[k] for k in ("confidence", "drops", "against")], [None] * 3)  # 只給 0050
+        self.assertNotIn("為什麼可能不漲", source)
+        fund, said = self.service.stock("0050.TW"), self.service.ask_source("跌這麼多要不要加碼？", "0050.TW")
+        self.assertIn("為什麼可能不漲：" + fund["against"][0], said)
+        self.assertIn("整個股市從 1997 年起", said)
+        for bad in ("None", "保證賺", "一定會漲"):
+            self.assertNotIn(bad, said + "".join(fund["against"]))
+        sure = fund["confidence"]
+        self.assertEqual([c["days"] for c in sure], [5, 20, 60])
+        self.assertFalse(sure[0]["guess"])  # 隨程式附的檢驗：一週輸給每次都猜漲
         self.assertIn("沒有買這一檔", source)
         self.assertIn("回答 5 題", source)
         self.service.save_plan(ANSWERS)
